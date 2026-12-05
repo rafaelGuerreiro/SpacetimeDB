@@ -24,7 +24,9 @@ use crate::spacetime_config::{
     find_and_load_with_env, find_and_load_with_env_from, CommandConfig, CommandSchema, CommandSchemaBuilder,
     FlatTarget, Key, LoadedConfig, SpacetimeConfig,
 };
-use crate::util::{add_auth_header_opt, get_auth_header, strip_verbatim_prefix, AuthHeader, ResponseExt};
+use crate::util::{
+    add_auth_header_opt, auth_header_from_saved_token, get_auth_header, strip_verbatim_prefix, AuthHeader, ResponseExt,
+};
 use crate::util::{decode_identity, YesOrNo};
 use crate::{build, common_args};
 
@@ -690,32 +692,56 @@ async fn execute_publish_configs<'a>(
             parse_optional_dotnet_version(dotnet_version.as_deref())?
         };
 
+        // The body contains secrets. Never replay it to a redirect destination.
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        let target_label = server
+            .unwrap_or(config.default_server_name().unwrap_or("<default>"))
+            .to_owned();
+        let saved_token = config.spacetimedb_token().cloned();
+
         if dry_run::Flow::of(dry_run.enabled) == dry_run::Flow::StopAfterPrePublish {
-            let (database, _) = validate_name_and_parent(name_or_identity, parent)?;
-            let database = database.context("--dry-run requires a database name or identity")?;
-            ensure_project_path_exists(path_to_project.as_deref())?;
-            let report = dry_run::run(
-                config,
-                dry_run::Input {
-                    database,
-                    domain: &percent_encode_name(database),
-                    host: &database_host,
-                    anon_identity,
-                    program: dry_run::Program {
-                        build: BuildInput {
-                            project: path_to_project,
-                            build_options,
-                            native_aot,
-                            dotnet_version,
+            let report = match dry_run_database(name_or_identity, parent, path_to_project.as_deref()) {
+                Err(e) => dry_run::Report::unusable_setup(name_or_identity.unwrap_or_default(), &database_host, &e),
+                Ok(database) => {
+                    let loaded = dry_run::load(
+                        dry_run::Program {
+                            build: BuildInput {
+                                project: path_to_project,
+                                build_options,
+                                native_aot,
+                                dotnet_version,
+                            },
+                            wasm_file,
+                            js_file,
                         },
-                        wasm_file,
-                        js_file,
-                    },
-                    env_config: command_config.get_config_value("env"),
-                    json: dry_run.json,
-                },
-            )
-            .await;
+                        command_config.get_config_value("env"),
+                    )
+                    .await;
+                    let delivery = Delivery {
+                        flow: dry_run::Flow::of(dry_run.enabled),
+                        host: &database_host,
+                        target_label,
+                        database: Some(database),
+                        parent: None,
+                        org: None,
+                        num_replicas: None,
+                        anon_identity,
+                        auth_header: auth_header_from_saved_token(config, anon_identity),
+                        saved_token,
+                        yes,
+                        clear_database,
+                        force_break_clients: false,
+                        environment_remove: EnvironmentRemove::No,
+                        json: dry_run.json,
+                        loaded,
+                    };
+                    deliver(&client, delivery)
+                        .await?
+                        .context("dry run produced no report")?
+                }
+            };
             return dry_run::finish(&report, dry_run.json, dry_run.allow_new_database);
         }
 
@@ -748,135 +774,227 @@ async fn execute_publish_configs<'a>(
         )?;
         print!("{}", environment);
 
-        let server_address = {
-            let url = Url::parse(&database_host)?;
-            url.host_str().unwrap_or("<default>").to_string()
+        let delivery = Delivery {
+            flow: dry_run::Flow::of(dry_run.enabled),
+            host: &database_host,
+            target_label,
+            database: name_or_identity,
+            parent,
+            org,
+            num_replicas,
+            anon_identity,
+            auth_header,
+            saved_token,
+            yes,
+            clear_database,
+            force_break_clients,
+            environment_remove: environment_options.remove.clone(),
+            json: dry_run.json,
+            loaded: Ok(Loaded {
+                program_bytes,
+                host_type,
+                environment,
+            }),
         };
-        if server_address != "localhost" && server_address != "127.0.0.1" {
-            println!("You are about to publish to a non-local server: {server_address}");
-            if !YesOrNo::new("Are you sure you want to proceed?")
-                .force(yes.publish_to_remote)
-                .default(false)
-                .prompt()?
-            {
-                anyhow::bail!("Publish aborted by user.");
-            }
+        deliver(&client, delivery).await?;
+    }
+
+    Ok(())
+}
+
+trait Execute {
+    async fn execute(&self, request: reqwest::Request) -> reqwest::Result<reqwest::Response>;
+}
+
+impl Execute for reqwest::Client {
+    async fn execute(&self, request: reqwest::Request) -> reqwest::Result<reqwest::Response> {
+        reqwest::Client::execute(self, request).await
+    }
+}
+
+struct Loaded {
+    program_bytes: Vec<u8>,
+    host_type: &'static str,
+    environment: environment::Resolved,
+}
+
+/// Everything either flow needs once the module is built and inspected.
+struct Delivery<'a> {
+    flow: dry_run::Flow,
+    host: &'a str,
+    target_label: String,
+    database: Option<&'a str>,
+    parent: Option<&'a str>,
+    org: Option<&'a str>,
+    num_replicas: Option<u8>,
+    anon_identity: bool,
+    auth_header: AuthHeader,
+    saved_token: Option<String>,
+    yes: YesFlags,
+    clear_database: ClearMode,
+    force_break_clients: bool,
+    environment_remove: EnvironmentRemove,
+    json: bool,
+    loaded: Result<Loaded, dry_run::LocalFailure>,
+}
+
+/// Sends every request through `exec`, so tests can list exactly what a flow would send.
+/// A dry run returns its report; a publish returns `None`.
+async fn deliver(exec: &impl Execute, delivery: Delivery<'_>) -> anyhow::Result<Option<dry_run::Report>> {
+    match delivery.flow {
+        dry_run::Flow::StopAfterPrePublish => Ok(Some(dry_run::check(exec, delivery).await)),
+        dry_run::Flow::Publish => {
+            publish_module(exec, delivery).await?;
+            Ok(None)
         }
+    }
+}
 
-        println!(
-            "Uploading to {} => {}",
-            server.unwrap_or(config.default_server_name().unwrap_or("<default>")),
-            database_host
-        );
+async fn publish_module(exec: &impl Execute, delivery: Delivery<'_>) -> anyhow::Result<()> {
+    let Delivery {
+        host: database_host,
+        target_label,
+        database: name_or_identity,
+        parent,
+        org,
+        num_replicas,
+        anon_identity,
+        auth_header,
+        saved_token,
+        yes,
+        clear_database,
+        force_break_clients,
+        environment_remove,
+        loaded,
+        ..
+    } = delivery;
+    let Loaded {
+        program_bytes,
+        host_type,
+        environment,
+    } = loaded.map_err(dry_run::LocalFailure::into_error)?;
 
-        // The body contains secrets. Never replay it to a redirect destination.
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
-        // If a name was given, ensure to percent-encode it.
-        // We also use PUT with a name or identity, and POST otherwise.
-        let mut builder = if let Some(name_or_identity) = name_or_identity {
-            let domain = percent_encode_name(name_or_identity);
-            let mut builder = client.put(format!("{database_host}/v1/database/{domain}"));
-
-            // note that this only happens in the case where we've passed a `name_or_identity`, but that's required if we pass `--clear-database`.
-            if clear_database == ClearMode::Always {
-                builder = confirm_and_clear(name_or_identity, yes.delete_data, builder)?;
-            } else {
-                builder = apply_pre_publish_if_needed(
-                    builder,
-                    &client,
-                    &database_host,
-                    name_or_identity,
-                    &domain,
-                    host_type,
-                    &program_bytes,
-                    &auth_header,
-                    clear_database,
-                    force_break_clients,
-                    yes,
-                )
-                .await?;
-            }
-
-            builder
-        } else {
-            client.post(format!("{database_host}/v1/database"))
-        };
-
-        if let Some(n) = num_replicas {
-            eprintln!("WARNING: Use of unstable option `--num-replicas`.\n");
-            builder = builder.query(&[("num_replicas", n)]);
-        }
-        if let Some(parent) = parent {
-            builder = builder.query(&[("parent", parent)]);
-        }
-        if let Some(org) = org {
-            builder = builder.query(&[("org", org)]);
-        }
-
-        println!("Publishing module...");
-
-        builder = add_auth_header_opt(builder, &auth_header);
-
-        // Set the host type.
-        builder = builder.query(&[("host_type", host_type)]);
-
-        let mut request = builder.body(program_bytes).build()?;
-        request
-            .headers_mut()
-            .typed_insert(SpacetimeEnvironment(environment.values));
-        request
-            .headers_mut()
-            .typed_insert(SpacetimeEnvironmentRemove(environment_options.remove.clone()));
-
-        let res = client.execute(request).await?;
-        let response: PublishResult = res.json_or_error().await?;
-        match response {
-            PublishResult::Success {
-                domain,
-                database_identity,
-                op,
-            } => {
-                let op = match op {
-                    PublishOp::Created => "Created new",
-                    PublishOp::Updated => "Updated",
-                };
-                if let Some(ref domain) = domain {
-                    println!("{op} database with name: {domain}, identity: {database_identity}");
-                } else {
-                    println!("{op} database with identity: {database_identity}");
-                }
-
-                if is_maincloud_host(&database_host)
-                    && let Some(domain) = domain.as_ref()
-                {
-                    println!("Dashboard: https://spacetimedb.com/{}", domain.as_ref());
-                }
-            }
-            PublishResult::PermissionDenied { name } => {
-                if anon_identity {
-                    anyhow::bail!("You need to be logged in as the owner of {name} to publish to {name}",);
-                }
-                // If we're not in the `anon_identity` case, then we have already forced the user to log in above (using `get_auth_header`), so this should be safe to unwrap.
-                let token = config.spacetimedb_token().unwrap();
-                let identity = decode_identity(token)?;
-                //TODO(jdetter): Have a nice name generator here, instead of using some abstract characters
-                // we should perhaps generate fun names like 'green-fire-dragon' instead
-                let suggested_tld: String = identity.chars().take(12).collect();
-                return Err(anyhow::anyhow!(
-                    "The database {name} is not registered to the identity you provided.\n\
-                    We suggest you push to either a domain owned by you, or a new domain like:\n\
-                    \tspacetime publish {suggested_tld}\n",
-                ));
-            }
-            PublishResult::EnvironmentError(EnvironmentPublishError::MissingRequiredEnvironment { keys }) => {
-                anyhow::bail!("Missing required environment variable(s) {keys:?}")
-            }
-            PublishResult::EnvironmentError(EnvironmentPublishError::VersionConflict(e)) => anyhow::bail!(e),
+    let server_address = {
+        let url = Url::parse(database_host)?;
+        url.host_str().unwrap_or("<default>").to_string()
+    };
+    if server_address != "localhost" && server_address != "127.0.0.1" {
+        println!("You are about to publish to a non-local server: {server_address}");
+        if !YesOrNo::new("Are you sure you want to proceed?")
+            .force(yes.publish_to_remote)
+            .default(false)
+            .prompt()?
+        {
+            anyhow::bail!("Publish aborted by user.");
         }
     }
 
+    println!("Uploading to {target_label} => {database_host}");
+
+    // Only builds requests; `exec` sends them.
+    let client = reqwest::Client::new();
+    // If a name was given, ensure to percent-encode it.
+    // We also use PUT with a name or identity, and POST otherwise.
+    let mut builder = if let Some(name_or_identity) = name_or_identity {
+        let domain = percent_encode_name(name_or_identity);
+        let mut builder = client.put(format!("{database_host}/v1/database/{domain}"));
+
+        // note that this only happens in the case where we've passed a `name_or_identity`, but that's required if we pass `--clear-database`.
+        if clear_database == ClearMode::Always {
+            builder = confirm_and_clear(name_or_identity, yes.delete_data, builder)?;
+        } else {
+            builder = apply_pre_publish_if_needed(
+                builder,
+                exec,
+                &client,
+                database_host,
+                name_or_identity,
+                host_type,
+                &program_bytes,
+                &auth_header,
+                clear_database,
+                force_break_clients,
+                yes,
+            )
+            .await?;
+        }
+
+        builder
+    } else {
+        client.post(format!("{database_host}/v1/database"))
+    };
+
+    if let Some(n) = num_replicas {
+        eprintln!("WARNING: Use of unstable option `--num-replicas`.\n");
+        builder = builder.query(&[("num_replicas", n)]);
+    }
+    if let Some(parent) = parent {
+        builder = builder.query(&[("parent", parent)]);
+    }
+    if let Some(org) = org {
+        builder = builder.query(&[("org", org)]);
+    }
+
+    println!("Publishing module...");
+
+    builder = add_auth_header_opt(builder, &auth_header);
+
+    // Set the host type.
+    builder = builder.query(&[("host_type", host_type)]);
+
+    let mut request = builder.body(program_bytes).build()?;
+    request
+        .headers_mut()
+        .typed_insert(SpacetimeEnvironment(environment.values));
+    request
+        .headers_mut()
+        .typed_insert(SpacetimeEnvironmentRemove(environment_remove));
+
+    let res = exec.execute(request).await?;
+    let response: PublishResult = res.json_or_error().await?;
+    match response {
+        PublishResult::Success {
+            domain,
+            database_identity,
+            op,
+        } => {
+            let op = match op {
+                PublishOp::Created => "Created new",
+                PublishOp::Updated => "Updated",
+            };
+            if let Some(ref domain) = domain {
+                println!("{op} database with name: {domain}, identity: {database_identity}");
+            } else {
+                println!("{op} database with identity: {database_identity}");
+            }
+
+            if is_maincloud_host(database_host)
+                && let Some(domain) = domain.as_ref()
+            {
+                println!("Dashboard: https://spacetimedb.com/{}", domain.as_ref());
+            }
+        }
+        PublishResult::PermissionDenied { name } => {
+            if anon_identity {
+                anyhow::bail!("You need to be logged in as the owner of {name} to publish to {name}",);
+            }
+            // If we're not in the `anon_identity` case, then we have already forced the user to log in above (using `get_auth_header`), so this should be safe to unwrap.
+            let token = saved_token.as_ref().unwrap();
+            let identity = decode_identity(token)?;
+            //TODO(jdetter): Have a nice name generator here, instead of using some abstract characters
+            // we should perhaps generate fun names like 'green-fire-dragon' instead
+            let suggested_tld: String = identity.chars().take(12).collect();
+            return Err(anyhow::anyhow!(
+                "The database {name} is not registered to the identity you provided.\n\
+                    We suggest you push to either a domain owned by you, or a new domain like:\n\
+                    \tspacetime publish {suggested_tld}\n",
+            ));
+        }
+        PublishResult::EnvironmentError(EnvironmentPublishError::MissingRequiredEnvironment { keys }) => {
+            anyhow::bail!("Missing required environment variable(s) {keys:?}")
+        }
+        PublishResult::EnvironmentError(EnvironmentPublishError::VersionConflict(e)) => anyhow::bail!(e),
+    }
     Ok(())
 }
 
@@ -887,6 +1005,16 @@ fn ensure_project_path_exists(path_to_project: Option<&std::path::Path>) -> anyh
         anyhow::bail!("Project path does not exist: {}", path_to_project.display());
     }
     Ok(())
+}
+
+fn dry_run_database<'a>(
+    name_or_identity: Option<&'a str>,
+    parent: Option<&'a str>,
+    path_to_project: Option<&std::path::Path>,
+) -> anyhow::Result<&'a str> {
+    let (database, _) = validate_name_and_parent(name_or_identity, parent)?;
+    ensure_project_path_exists(path_to_project)?;
+    database.context("--dry-run requires a database name or identity")
 }
 
 fn percent_encode_name(name_or_identity: &str) -> String {
@@ -1007,10 +1135,10 @@ pub fn pretty_print_style_from_env() -> PrettyPrintStyle {
 #[allow(clippy::too_many_arguments)]
 async fn apply_pre_publish_if_needed(
     mut builder: reqwest::RequestBuilder,
+    exec: &impl Execute,
     client: &reqwest::Client,
     base_url: &str,
     name_or_identity: &str,
-    domain: &str,
     host_type: &str,
     program_bytes: &[u8],
     auth_header: &AuthHeader,
@@ -1021,7 +1149,17 @@ async fn apply_pre_publish_if_needed(
     // The caller enforces this
     assert!(clear_database != ClearMode::Always);
 
-    if let Some(pre) = call_pre_publish(client, base_url, domain, host_type, program_bytes, auth_header).await? {
+    if let Some(pre) = call_pre_publish(
+        exec,
+        client,
+        base_url,
+        name_or_identity,
+        host_type,
+        program_bytes,
+        auth_header,
+    )
+    .await?
+    {
         let major_version_upgrade = match &pre {
             PrePublishResult::AutoMigrate(auto) => auto.major_version_upgrade,
             PrePublishResult::ManualMigrate(manual) => manual.major_version_upgrade,
@@ -1066,29 +1204,54 @@ async fn apply_pre_publish_if_needed(
     Ok(builder)
 }
 
+/// The `/pre_publish` endpoint under the server URL. The path is built from segments and
+/// checked, because a query string would otherwise swallow the suffix and send the request
+/// to the publish route.
+fn pre_publish_url(database_host: &str, database: &str) -> anyhow::Result<Url> {
+    let mut url = Url::parse(database_host).with_context(|| format!("invalid server URL {database_host:?}"))?;
+    ensure!(
+        matches!(url.scheme(), "http" | "https"),
+        "server URL {database_host:?} must use http or https"
+    );
+    ensure!(
+        url.query().is_none() && url.fragment().is_none(),
+        "server URL {database_host:?} must not contain a query or fragment"
+    );
+    url.path_segments_mut()
+        .map_err(|()| anyhow::anyhow!("server URL {database_host:?} cannot hold a path"))?
+        .pop_if_empty()
+        .extend(["v1", "database", database, "pre_publish"]);
+    ensure!(
+        url.path().ends_with("/pre_publish"),
+        "refusing to send to {url}: it is not a pre_publish endpoint"
+    );
+    Ok(url)
+}
+
 /// The only request `--dry-run` sends to a database route.
 fn pre_publish_request(
     client: &reqwest::Client,
     database_host: &str,
-    domain: &str,
+    database: &str,
     host_type: &str,
     program_bytes: &[u8],
     auth_header: &AuthHeader,
     style: PrettyPrintStyle,
-) -> reqwest::Result<reqwest::Request> {
+) -> anyhow::Result<reqwest::Request> {
     let builder = client
-        .post(format!("{database_host}/v1/database/{domain}/pre_publish"))
+        .post(pre_publish_url(database_host, database)?)
         .query(&[("style", style)])
         .query(&[("host_type", host_type)]);
-    add_auth_header_opt(builder, auth_header)
+    Ok(add_auth_header_opt(builder, auth_header)
         .body(program_bytes.to_vec())
-        .build()
+        .build()?)
 }
 
 async fn call_pre_publish(
+    exec: &impl Execute,
     client: &reqwest::Client,
     database_host: &str,
-    domain: &str,
+    database: &str,
     host_type: &str,
     program_bytes: &[u8],
     auth_header: &AuthHeader,
@@ -1097,13 +1260,13 @@ async fn call_pre_publish(
     let request = pre_publish_request(
         client,
         database_host,
-        domain,
+        database,
         host_type,
         program_bytes,
         auth_header,
         pretty_print_style_from_env(),
     )?;
-    let res = client.execute(request).await?;
+    let res = exec.execute(request).await?;
 
     if res.status() == StatusCode::NOT_FOUND {
         // This is a new database, so there are no breaking changes
@@ -1657,6 +1820,135 @@ mod tests {
         assert!(cli()
             .try_get_matches_from(["publish", "--dry-run", "--json", "--allow-new-database", "db"])
             .is_ok());
+    }
+
+    #[derive(Default)]
+    struct Recorder {
+        sent: std::sync::Mutex<Vec<(reqwest::Method, String)>>,
+    }
+
+    impl Execute for Recorder {
+        async fn execute(&self, request: reqwest::Request) -> reqwest::Result<reqwest::Response> {
+            self.sent
+                .lock()
+                .unwrap()
+                .push((request.method().clone(), request.url().path().to_owned()));
+            Ok(reqwest::Response::from(
+                http::Response::builder().status(404).body("").unwrap(),
+            ))
+        }
+    }
+
+    impl Recorder {
+        fn sent(&self) -> Vec<(reqwest::Method, String)> {
+            self.sent.lock().unwrap().clone()
+        }
+    }
+
+    fn delivery<'a>(flow: dry_run::Flow, host: &'a str, auth_header: AuthHeader) -> Delivery<'a> {
+        Delivery {
+            flow,
+            host,
+            target_label: "test".to_owned(),
+            database: Some("db"),
+            parent: None,
+            org: None,
+            num_replicas: None,
+            anon_identity: false,
+            auth_header,
+            saved_token: None,
+            yes: YesFlags::default(),
+            clear_database: ClearMode::Never,
+            force_break_clients: false,
+            environment_remove: EnvironmentRemove::No,
+            json: true,
+            loaded: Ok(Loaded {
+                program_bytes: vec![0],
+                host_type: "Wasm",
+                environment: environment::Resolved::default(),
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn dry_run_sends_exactly_one_pre_publish_post() {
+        for host in ["http://127.0.0.1:3000", "http://127.0.0.1:3000/base/path/"] {
+            let recorder = Recorder::default();
+            let report = deliver(
+                &recorder,
+                delivery(dry_run::Flow::StopAfterPrePublish, host, AuthHeader::bearer("t")),
+            )
+            .await
+            .unwrap()
+            .expect("a dry run reports");
+
+            let prefix = host.trim_start_matches("http://127.0.0.1:3000").trim_end_matches('/');
+            assert_eq!(
+                recorder.sent(),
+                [(reqwest::Method::POST, format!("{prefix}/v1/database/db/pre_publish"))]
+            );
+            assert_eq!(report.exit_code(false), 3, "the recorder answers 404");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_recorder_sees_a_put_when_the_publish_flow_runs() {
+        let recorder = Recorder::default();
+        let _ = deliver(
+            &recorder,
+            delivery(dry_run::Flow::Publish, "http://127.0.0.1:3000", AuthHeader::bearer("t")),
+        )
+        .await;
+
+        assert!(
+            recorder.sent().iter().any(|(method, _)| method == reqwest::Method::PUT),
+            "{:?}",
+            recorder.sent()
+        );
+    }
+
+    #[tokio::test]
+    async fn dry_run_without_credentials_or_with_anonymous_sends_nothing() {
+        for (auth, anonymous) in [(AuthHeader::anonymous(), false), (AuthHeader::bearer("t"), true)] {
+            let recorder = Recorder::default();
+            let mut d = delivery(dry_run::Flow::StopAfterPrePublish, "http://127.0.0.1:3000", auth);
+            d.anon_identity = anonymous;
+            let report = deliver(&recorder, d).await.unwrap().unwrap();
+
+            assert!(recorder.sent().is_empty());
+            assert_eq!(report.exit_code(true), 4);
+        }
+    }
+
+    #[tokio::test]
+    async fn dry_run_with_a_query_in_the_server_url_sends_nothing() {
+        let recorder = Recorder::default();
+        let d = delivery(
+            dry_run::Flow::StopAfterPrePublish,
+            "http://127.0.0.1:3000/?x=",
+            AuthHeader::bearer("t"),
+        );
+        let report = deliver(&recorder, d).await.unwrap().unwrap();
+
+        assert!(recorder.sent().is_empty());
+        assert_eq!(report.exit_code(true), 4);
+    }
+
+    #[test]
+    fn pre_publish_url_is_built_from_path_segments() {
+        let url = |host: &str| pre_publish_url(host, "db").map(|url| url.to_string());
+        assert_eq!(url("https://host").unwrap(), "https://host/v1/database/db/pre_publish");
+        assert_eq!(
+            url("https://host/base/").unwrap(),
+            "https://host/base/v1/database/db/pre_publish"
+        );
+        assert_eq!(
+            pre_publish_url("https://host", "a b").unwrap().path(),
+            "/v1/database/a%20b/pre_publish"
+        );
+        for rejected in ["https://host/?x=1", "https://host/#frag", "ftp://host", "not a url"] {
+            assert!(url(rejected).is_err(), "{rejected}");
+        }
     }
 
     #[test]

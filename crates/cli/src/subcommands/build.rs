@@ -131,7 +131,9 @@ pub async fn exec_with_argstring(
     dotnet_version: Option<u8>,
 ) -> Result<(PathBuf, &'static str), anyhow::Error> {
     let argv = exec_with_argstring_argv(project_path, arg_string);
-    let arg_matches = cli().get_matches_from(argv);
+    let arg_matches = cli()
+        .try_get_matches_from(argv)
+        .map_err(|e| anyhow::anyhow!("invalid --build-options: {}", e.render()))?;
 
     let module_path = arg_matches
         .get_one::<PathBuf>("module_path")
@@ -189,6 +191,15 @@ mod tests {
         let matches = cli().try_get_matches_from(["build", "--dotnet-version", "10"]).unwrap();
 
         assert_eq!(matches.get_one::<u8>("dotnet_version").copied(), Some(10));
+    }
+
+    #[tokio::test]
+    async fn build_options_help_is_an_error_not_output_and_exit() {
+        let error = super::exec_with_argstring(Path::new("project"), "--help", false, None)
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("invalid --build-options"), "{error:#}");
     }
 
     #[test]

@@ -188,7 +188,7 @@ pub(crate) fn build_csharp(
     // global.json won't have any effect and wrong .NET SDK might be picked.
     macro_rules! dotnet {
         ($($arg:expr),*) => {
-            super::narrate(duct::cmd!("dotnet", $($arg),*)).dir(project_path)
+            duct::cmd!("dotnet", $($arg),*).dir(project_path)
         };
     }
 
@@ -313,12 +313,12 @@ pub(crate) fn build_csharp(
                 // Finally, try to install the workload ourselves. On some systems
                 // this might require elevated privileges, so print a nice error
                 // message if it fails.
-                dotnet!(
+                super::narrate(dotnet!(
                     "workload",
                     "install",
                     "wasi-experimental",
                     "--skip-manifest-update"
-                )
+                ))
                 .stderr_capture()
                 .run()
                 .context(concat!(

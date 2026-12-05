@@ -206,6 +206,17 @@ pub struct AuthHeader {
     token: Option<String>,
 }
 impl AuthHeader {
+    pub fn is_authenticated(&self) -> bool {
+        self.token.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bearer(token: &str) -> Self {
+        Self {
+            token: Some(token.to_owned()),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn anonymous() -> Self {
         Self { token: None }

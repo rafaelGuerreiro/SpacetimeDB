@@ -17,6 +17,12 @@ use tokio::io::AsyncReadExt;
 #[error("{0}")]
 pub(crate) struct ModuleRejected(String);
 
+/// The inspector reports a module it refuses by returning an error, which exits with 1.
+/// A signal or a panic is the inspector failing, not the module being wrong.
+fn inspector_rejected(status: std::process::ExitStatus) -> bool {
+    status.code() == Some(1)
+}
+
 pub(crate) fn is_module_rejection(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| cause.is::<ModuleRejected>())
 }
@@ -208,10 +214,15 @@ async fn inspect_observed(
                     let status = child.wait().await.context("Cannot reap local module inspector")?;
                     observation.reaped(status);
                     if !status.success() {
-                        return Err(anyhow::Error::from(ModuleRejected(format!(
+                        let message = format!(
                             "Local module schema inspection failed{}",
                             inspector_diagnostics(&diagnostics)
-                        ))));
+                        );
+                        return Err(if inspector_rejected(status) {
+                            anyhow::Error::from(ModuleRejected(message))
+                        } else {
+                            anyhow::anyhow!("{message} ({status})")
+                        });
                     }
                     Ok(())
                 }) => result.unwrap_or_else(|_| Err(anyhow::anyhow!("Local module schema inspection timed out"))),
