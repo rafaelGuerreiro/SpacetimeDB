@@ -233,8 +233,10 @@ fn only_an_inspector_error_exit_is_a_module_rejection() {
 #[cfg(unix)]
 #[tokio::test]
 async fn rejection_is_marked_only_when_asked_for() {
+    // The inspector runs with a cleared environment, so the variable can only come from the marking.
     let (_dir, extractor) = inspector(&format!(
-        "[ \"${MODULE_REJECTED_EXIT_CODE_ENV}\" = {MODULE_REJECTED_EXIT_CODE} ] && exit {MODULE_REJECTED_EXIT_CODE}; exit 1"
+        "echo \"rejection-var=${{{MODULE_REJECTED_EXIT_CODE_ENV}-unset}}\" >&2; \
+         [ \"${{{MODULE_REJECTED_EXIT_CODE_ENV}-}}\" = {MODULE_REJECTED_EXIT_CODE} ] && exit {MODULE_REJECTED_EXIT_CODE}; exit 1"
     ));
     let run = |mark_rejection| {
         inspect_observed(
@@ -247,6 +249,11 @@ async fn rejection_is_marked_only_when_asked_for() {
         )
     };
 
-    assert!(is_module_rejection(&run(true).await.unwrap_err()));
-    assert!(!is_module_rejection(&run(false).await.unwrap_err()));
+    let marked = run(true).await.unwrap_err();
+    assert!(is_module_rejection(&marked), "{marked:#}");
+    assert!(format!("{marked:#}").contains("rejection-var=65"), "{marked:#}");
+
+    let unmarked = run(false).await.unwrap_err();
+    assert!(!is_module_rejection(&unmarked), "{unmarked:#}");
+    assert!(format!("{unmarked:#}").contains("rejection-var=unset"), "{unmarked:#}");
 }

@@ -558,11 +558,7 @@ pub async fn exec_with_options(
         clear_database,
         yes,
         &environment_options,
-        DryRunOptions {
-            enabled: args.get_flag("dry_run"),
-            json: args.get_flag("json"),
-            allow_new_database: args.get_flag("allow_new_database"),
-        },
+        DryRunOptions::from_args(args),
         &RealIo::new()?,
     )
     .await
@@ -573,6 +569,16 @@ struct DryRunOptions {
     enabled: bool,
     json: bool,
     allow_new_database: bool,
+}
+
+impl DryRunOptions {
+    fn from_args(args: &ArgMatches) -> Self {
+        Self {
+            enabled: args.get_flag("dry_run"),
+            json: args.get_flag("json"),
+            allow_new_database: args.get_flag("allow_new_database"),
+        }
+    }
 }
 
 pub async fn exec_from_entry(
@@ -617,6 +623,9 @@ async fn execute_publish_configs<'a>(
     dry_run: DryRunOptions,
     io: &impl Io,
 ) -> Result<(), anyhow::Error> {
+    if !dry_run.enabled {
+        io.enter_normal_publish()?;
+    }
     ensure!(
         !dry_run.enabled || publish_configs.len() == 1,
         "--dry-run checks one database at a time; pass the database name or identity to select a single target"
@@ -726,7 +735,6 @@ async fn execute_publish_configs<'a>(
             };
             return dry_run::finish(&report, dry_run.json, dry_run.allow_new_database);
         }
-        io.enter_normal_publish()?;
 
         // If the user didn't specify an identity and we didn't specify an anonymous identity, then
         // we want to use the default identity
@@ -879,7 +887,7 @@ async fn execute_publish_configs<'a>(
 /// Everything a dry run does outside the process: sending requests and loading the module.
 /// Tests replace it to list the requests a flow makes.
 trait Io {
-    /// Called once where a normal publish begins, before it can read a file or open a connection.
+    /// Called once on entry to a normal publish, before it can probe the disk, read a file or open a connection.
     /// Tests fail here so a dry run that falls through cannot touch the disk or the network.
     fn enter_normal_publish(&self) -> anyhow::Result<()>;
     async fn execute(&self, request: reqwest::Request) -> reqwest::Result<reqwest::Response>;
@@ -1781,14 +1789,13 @@ mod tests {
     async fn dispatch_mode(io: &FakeIo, token: Option<&str>, args: &[&str], dry_run: bool) -> anyhow::Result<()> {
         let cmd = cli();
         let schema = build_publish_schema(&cmd).unwrap();
-        let mut argv = vec![
-            "publish",
-            "--no-config",
-            "--dry-run",
-            "--json",
-            "--bin-path",
-            "module.wasm",
-        ];
+        let mut argv = vec!["publish", "--no-config"];
+        if !args.contains(&"--env-only") {
+            argv.extend(["--bin-path", "module.wasm"]);
+        }
+        if dry_run {
+            argv.extend(["--dry-run", "--json"]);
+        }
         argv.extend_from_slice(args);
         let matches = cmd.get_matches_from(argv);
         let command_config = CommandConfig::new(&schema, HashMap::new(), &matches).unwrap();
@@ -1802,13 +1809,9 @@ mod tests {
             false,
             None,
             ClearMode::Never,
-            YesFlags::default(),
-            &EnvironmentOptions::default(),
-            DryRunOptions {
-                enabled: dry_run,
-                json: dry_run,
-                allow_new_database: false,
-            },
+            yes_flags_from_args(&matches),
+            &EnvironmentOptions::from_args(&matches).unwrap(),
+            DryRunOptions::from_args(&matches),
             io,
         )
         .await
@@ -1834,13 +1837,18 @@ mod tests {
 
     #[tokio::test]
     async fn normal_publish_stops_at_the_guard_before_any_file_or_request() {
-        let io = FakeIo::answering_compatible();
-        let error = dispatch_mode(&io, Some("token"), &["-s", "http://127.0.0.1:3000", "db"], false)
-            .await
-            .unwrap_err();
+        let server = ["-s", "http://127.0.0.1:3000"];
+        for extra in [&["db"][..], &["--env-only", "db"]] {
+            let io = FakeIo::answering_compatible();
+            let args: Vec<&str> = server.iter().chain(extra).copied().collect();
+            let error = dispatch_mode(&io, Some("token"), &args, false).await.unwrap_err();
 
-        assert!(error.to_string().contains("normal publish was reached"), "{error:#}");
-        assert!(io.sent().is_empty());
+            assert!(
+                error.to_string().contains("normal publish was reached"),
+                "{args:?}: {error:#}"
+            );
+            assert!(io.sent().is_empty(), "{args:?}");
+        }
     }
 
     #[tokio::test]
