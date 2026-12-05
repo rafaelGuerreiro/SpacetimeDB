@@ -1,3 +1,4 @@
+mod dry_run;
 mod environment;
 #[cfg(test)]
 mod wire_tests;
@@ -108,6 +109,9 @@ pub fn build_publish_schema(command: &clap::Command) -> Result<CommandSchema, an
         .key(Key::new("native_aot").module_specific())
         .key(Key::new("dotnet_version").module_specific())
         .exclude("clear-database")
+        .exclude("dry_run")
+        .exclude("allow_new_database")
+        .exclude("json")
         .exclude("yes")
         .exclude("no_config")
         .exclude("env")
@@ -291,6 +295,27 @@ i.e. only lowercase ASCII letters and numbers, separated by dashes."),
         )
         .arg(common_args::server()
                 .help("The nickname, domain name or URL of the server to host the database."),
+        )
+        .arg(
+            Arg::new("dry_run")
+                .long("dry-run")
+                .action(SetTrue)
+                .conflicts_with_all(["clear-database", "break_clients", "env_only", "unset_env", "replace_env", "num_replicas", "parent", "organization"])
+                .help("Build and check the module against the existing database without publishing. Exits 0 if compatible, 1 if invalid, 2 if publishing would need --delete-data, 3 if the database does not exist, 4 on any other failure.")
+        )
+        .arg(
+            Arg::new("allow_new_database")
+                .long("allow-new-database")
+                .action(SetTrue)
+                .requires("dry_run")
+                .help("With --dry-run, exit 0 instead of 3 when the database does not exist yet.")
+        )
+        .arg(
+            Arg::new("json")
+                .long("json")
+                .action(SetTrue)
+                .requires("dry_run")
+                .help("With --dry-run, print the result as one JSON object on stdout.")
         )
         .arg(
             Arg::new("yes")
@@ -519,6 +544,11 @@ pub async fn exec_with_options(
     let environment_options = EnvironmentOptions::from_args(args)?;
     let config_dir = loaded_config_ref.map(|lc| lc.config_dir.as_path());
 
+    let dry_run = DryRunOptions {
+        enabled: args.get_flag("dry_run"),
+        json: args.get_flag("json"),
+        allow_new_database: args.get_flag("allow_new_database"),
+    };
     execute_publish_configs(
         &mut config,
         publish_configs,
@@ -527,8 +557,16 @@ pub async fn exec_with_options(
         clear_database,
         yes,
         &environment_options,
+        dry_run,
     )
     .await
+}
+
+#[derive(Clone, Copy, Default)]
+struct DryRunOptions {
+    enabled: bool,
+    json: bool,
+    allow_new_database: bool,
 }
 
 pub async fn exec_from_entry(
@@ -555,10 +593,12 @@ pub async fn exec_from_entry(
         clear_database,
         yes,
         &EnvironmentOptions::default(),
+        DryRunOptions::default(),
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_publish_configs<'a>(
     config: &mut Config,
     publish_configs: Vec<CommandConfig<'a>>,
@@ -567,7 +607,12 @@ async fn execute_publish_configs<'a>(
     clear_database: ClearMode,
     yes: YesFlags,
     environment_options: &EnvironmentOptions,
+    dry_run: DryRunOptions,
 ) -> Result<(), anyhow::Error> {
+    ensure!(
+        !dry_run.enabled || publish_configs.len() == 1,
+        "--dry-run checks one database at a time; pass the database name or identity to select a single target"
+    );
     // Execute publish for each config
     for command_config in publish_configs {
         // Get values using command_config.get_one() which merges CLI + config
@@ -602,7 +647,7 @@ async fn execute_publish_configs<'a>(
             })
         };
 
-        if using_config {
+        if using_config && !dry_run.enabled {
             if let Some(path_to_project) = path_to_project.as_ref() {
                 println!(
                     "Publishing module {} to database '{}'",
@@ -634,12 +679,6 @@ async fn execute_publish_configs<'a>(
             parse_optional_dotnet_version(dotnet_version.as_deref())?
         };
 
-        // If the user didn't specify an identity and we didn't specify an anonymous identity, then
-        // we want to use the default identity
-        // TODO(jdetter): We should maybe have some sort of user prompt here for them to be able to
-        //  easily create a new identity with an email
-        let auth_header = get_auth_header(config, anon_identity, server, !yes.skip_login).await?;
-
         let (name_or_identity, parent) = validate_name_and_parent(name_or_identity, parent)?;
 
         if let Some(path_to_project) = path_to_project.as_ref()
@@ -651,25 +690,45 @@ async fn execute_publish_configs<'a>(
             ));
         }
 
+        let build_input = BuildInput {
+            project: path_to_project,
+            build_options,
+            native_aot,
+            dotnet_version,
+            progress_to_stderr: dry_run.enabled,
+        };
+        if dry_run::Flow::of(dry_run.enabled) == dry_run::Flow::StopAfterPrePublish {
+            let database = name_or_identity.context("--dry-run requires a database name or identity")?;
+            let report = dry_run::run(
+                config,
+                dry_run::Input {
+                    server,
+                    database,
+                    domain: &percent_encode_name(database),
+                    host: &database_host,
+                    anon_identity,
+                    program: dry_run::Program {
+                        build: build_input,
+                        wasm_file,
+                        js_file,
+                    },
+                    env_config: command_config.get_config_value("env"),
+                    json: dry_run.json,
+                },
+            )
+            .await;
+            return dry_run::finish(&report, dry_run.json, dry_run.allow_new_database);
+        }
+
+        // If the user didn't specify an identity and we didn't specify an anonymous identity, then
+        // we want to use the default identity
+        // TODO(jdetter): We should maybe have some sort of user prompt here for them to be able to
+        //  easily create a new identity with an email
+        let auth_header = get_auth_header(config, anon_identity, server, !yes.skip_login).await?;
+
         // Decide program file path and read program.
         // Optionally build the program.
-        let (path_to_program, host_type) = if let Some(path) = wasm_file {
-            println!("(WASM) Skipping build. Instead we are publishing {}", path.display());
-            (path.clone(), "Wasm")
-        } else if let Some(path) = js_file {
-            println!("(JS) Skipping build. Instead we are publishing {}", path.display());
-            (path.clone(), "Js")
-        } else {
-            build::exec_with_argstring(
-                path_to_project
-                    .as_ref()
-                    .expect("path_to_project must exist when publishing from source"),
-                &build_options,
-                native_aot,
-                dotnet_version,
-            )
-            .await?
-        };
+        let (path_to_program, host_type) = build_program(build_input, wasm_file, js_file).await?;
         let program_bytes = environment::read_program(&path_to_program)?;
         let module_schema = environment::inspect(&program_bytes, host_type).await?;
         let environment = environment::resolve(
@@ -707,8 +766,7 @@ async fn execute_publish_configs<'a>(
         // If a name was given, ensure to percent-encode it.
         // We also use PUT with a name or identity, and POST otherwise.
         let mut builder = if let Some(name_or_identity) = name_or_identity {
-            let encode_set = const { &percent_encoding::NON_ALPHANUMERIC.remove(b'_').remove(b'-') };
-            let domain = percent_encoding::percent_encode(name_or_identity.as_bytes(), encode_set);
+            let domain = percent_encode_name(name_or_identity);
             let mut builder = client.put(format!("{database_host}/v1/database/{domain}"));
 
             // note that this only happens in the case where we've passed a `name_or_identity`, but that's required if we pass `--clear-database`.
@@ -720,7 +778,7 @@ async fn execute_publish_configs<'a>(
                     &client,
                     &database_host,
                     name_or_identity,
-                    &domain.to_string(),
+                    &domain,
                     host_type,
                     &program_bytes,
                     &auth_header,
@@ -812,6 +870,59 @@ async fn execute_publish_configs<'a>(
     Ok(())
 }
 
+fn percent_encode_name(name_or_identity: &str) -> String {
+    let encode_set = const { &percent_encoding::NON_ALPHANUMERIC.remove(b'_').remove(b'-') };
+    percent_encoding::percent_encode(name_or_identity.as_bytes(), encode_set).to_string()
+}
+
+struct BuildInput {
+    project: Option<PathBuf>,
+    build_options: String,
+    native_aot: bool,
+    dotnet_version: Option<u8>,
+    /// stdout carries only the dry-run result.
+    progress_to_stderr: bool,
+}
+
+/// Build the module unless a precompiled file was given.
+async fn build_program(
+    build: BuildInput,
+    wasm_file: Option<PathBuf>,
+    js_file: Option<PathBuf>,
+) -> anyhow::Result<(PathBuf, &'static str)> {
+    let progress = |message: String| {
+        if build.progress_to_stderr {
+            eprintln!("{message}");
+        } else {
+            println!("{message}");
+        }
+    };
+    if let Some(path) = wasm_file {
+        progress(format!(
+            "(WASM) Skipping build. Instead we are publishing {}",
+            path.display()
+        ));
+        return Ok((path, "Wasm"));
+    }
+    if let Some(path) = js_file {
+        progress(format!(
+            "(JS) Skipping build. Instead we are publishing {}",
+            path.display()
+        ));
+        return Ok((path, "Js"));
+    }
+    build::exec_with_argstring(
+        build
+            .project
+            .as_ref()
+            .expect("path_to_project must exist when publishing from source"),
+        &build.build_options,
+        build.native_aot,
+        build.dotnet_version,
+    )
+    .await
+}
+
 fn default_publish_module_path(current_dir: &std::path::Path) -> PathBuf {
     let spacetimedb_dir = current_dir.join("spacetimedb");
     if spacetimedb_dir.is_dir() {
@@ -890,7 +1001,7 @@ async fn apply_pre_publish_if_needed(
     client: &reqwest::Client,
     base_url: &str,
     name_or_identity: &str,
-    domain: &String,
+    domain: &str,
     host_type: &str,
     program_bytes: &[u8],
     auth_header: &AuthHeader,
@@ -901,16 +1012,7 @@ async fn apply_pre_publish_if_needed(
     // The caller enforces this
     assert!(clear_database != ClearMode::Always);
 
-    if let Some(pre) = call_pre_publish(
-        client,
-        base_url,
-        &domain.to_string(),
-        host_type,
-        program_bytes,
-        auth_header,
-    )
-    .await?
-    {
+    if let Some(pre) = call_pre_publish(client, base_url, domain, host_type, program_bytes, auth_header).await? {
         let major_version_upgrade = match &pre {
             PrePublishResult::AutoMigrate(auto) => auto.major_version_upgrade,
             PrePublishResult::ManualMigrate(manual) => manual.major_version_upgrade,
@@ -955,24 +1057,45 @@ async fn apply_pre_publish_if_needed(
     Ok(builder)
 }
 
+/// The only request `--dry-run` sends to a database route.
+async fn pre_publish_response(
+    client: &reqwest::Client,
+    database_host: &str,
+    domain: &str,
+    host_type: &str,
+    program_bytes: &[u8],
+    auth_header: &AuthHeader,
+    style: PrettyPrintStyle,
+) -> reqwest::Result<reqwest::Response> {
+    let builder = client
+        .post(format!("{database_host}/v1/database/{domain}/pre_publish"))
+        .query(&[("style", style)])
+        .query(&[("host_type", host_type)]);
+    add_auth_header_opt(builder, auth_header)
+        .body(program_bytes.to_vec())
+        .send()
+        .await
+}
+
 async fn call_pre_publish(
     client: &reqwest::Client,
     database_host: &str,
-    domain: &String,
+    domain: &str,
     host_type: &str,
     program_bytes: &[u8],
     auth_header: &AuthHeader,
 ) -> Result<Option<PrePublishResult>, anyhow::Error> {
-    let mut builder = client.post(format!("{database_host}/v1/database/{domain}/pre_publish"));
-    let style: PrettyPrintStyle = pretty_print_style_from_env();
-    builder = builder
-        .query(&[("pretty_print_style", style)])
-        .query(&[("host_type", host_type)]);
-
-    builder = add_auth_header_opt(builder, auth_header);
-
     println!("Checking for breaking changes...");
-    let res = builder.body(program_bytes.to_vec()).send().await?;
+    let res = pre_publish_response(
+        client,
+        database_host,
+        domain,
+        host_type,
+        program_bytes,
+        auth_header,
+        pretty_print_style_from_env(),
+    )
+    .await?;
 
     if res.status() == StatusCode::NOT_FOUND {
         // This is a new database, so there are no breaking changes
@@ -1498,6 +1621,34 @@ mod tests {
     fn test_yes_flag_invalid_value_errors() {
         let result = cli().try_get_matches_from(vec!["publish", "--yes=bogus"]);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_dry_run_conflicts_with_flags_that_change_the_database() {
+        for flag in [
+            "--delete-data",
+            "--break-clients",
+            "--env-only",
+            "--replace-env",
+            "--unset-env=KEY",
+            "--num-replicas=2",
+            "--parent=p",
+            "--organization=o",
+        ] {
+            assert!(
+                cli().try_get_matches_from(["publish", "--dry-run", flag]).is_err(),
+                "--dry-run accepted {flag}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_dry_run_modifiers_require_dry_run() {
+        assert!(cli().try_get_matches_from(["publish", "--json"]).is_err());
+        assert!(cli().try_get_matches_from(["publish", "--allow-new-database"]).is_err());
+        assert!(cli()
+            .try_get_matches_from(["publish", "--dry-run", "--json", "--allow-new-database", "db"])
+            .is_ok());
     }
 
     #[test]
