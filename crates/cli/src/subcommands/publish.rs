@@ -726,6 +726,7 @@ async fn execute_publish_configs<'a>(
             };
             return dry_run::finish(&report, dry_run.json, dry_run.allow_new_database);
         }
+        io.enter_normal_publish()?;
 
         // If the user didn't specify an identity and we didn't specify an anonymous identity, then
         // we want to use the default identity
@@ -745,7 +746,7 @@ async fn execute_publish_configs<'a>(
             native_aot,
             dotnet_version,
         };
-        let (path_to_program, host_type) = build_program(build_input, wasm_file, js_file).await?;
+        let (path_to_program, host_type) = build_program(build_input, wasm_file, js_file, false).await?;
         let program_bytes = environment::read_program(&path_to_program)?;
         let module_schema = environment::inspect(&program_bytes, host_type).await?;
         let environment = environment::resolve(
@@ -878,6 +879,9 @@ async fn execute_publish_configs<'a>(
 /// Everything a dry run does outside the process: sending requests and loading the module.
 /// Tests replace it to list the requests a flow makes.
 trait Io {
+    /// Called once where a normal publish begins, before it can read a file or open a connection.
+    /// Tests fail here so a dry run that falls through cannot touch the disk or the network.
+    fn enter_normal_publish(&self) -> anyhow::Result<()>;
     async fn execute(&self, request: reqwest::Request) -> reqwest::Result<reqwest::Response>;
     async fn load(
         &self,
@@ -901,6 +905,10 @@ impl RealIo {
 }
 
 impl Io for RealIo {
+    fn enter_normal_publish(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     async fn execute(&self, request: reqwest::Request) -> reqwest::Result<reqwest::Response> {
         self.client.execute(request).await
     }
@@ -925,6 +933,7 @@ async fn build_program(
     build: BuildInput,
     wasm_file: Option<PathBuf>,
     js_file: Option<PathBuf>,
+    dry_run: bool,
 ) -> anyhow::Result<(PathBuf, &'static str)> {
     if let Some(path) = wasm_file {
         crate::tasks::progress(format!(
@@ -940,16 +949,15 @@ async fn build_program(
         ));
         return Ok((path, "Js"));
     }
-    build::exec_with_argstring(
-        build
-            .project
-            .as_ref()
-            .expect("path_to_project must exist when publishing from source"),
-        &build.build_options,
-        build.native_aot,
-        build.dotnet_version,
-    )
-    .await
+    let project = build
+        .project
+        .as_ref()
+        .expect("path_to_project must exist when publishing from source");
+    if dry_run {
+        return build::try_exec_with_argstring(project, &build.build_options, build.native_aot, build.dotnet_version)
+            .await;
+    }
+    build::exec_with_argstring(project, &build.build_options, build.native_aot, build.dotnet_version).await
 }
 
 fn ensure_project_path_exists(path_to_project: Option<&std::path::Path>) -> anyhow::Result<()> {
@@ -1735,6 +1743,10 @@ mod tests {
     }
 
     impl Io for FakeIo {
+        fn enter_normal_publish(&self) -> anyhow::Result<()> {
+            anyhow::bail!("normal publish was reached")
+        }
+
         async fn execute(&self, request: reqwest::Request) -> reqwest::Result<reqwest::Response> {
             self.sent
                 .lock()
@@ -1763,6 +1775,10 @@ mod tests {
 
     /// Runs the production dispatch for `spacetime publish <args>` against `io`, with a login unless `token` is empty.
     async fn dispatch(io: &FakeIo, token: Option<&str>, args: &[&str]) -> anyhow::Result<()> {
+        dispatch_mode(io, token, args, true).await
+    }
+
+    async fn dispatch_mode(io: &FakeIo, token: Option<&str>, args: &[&str], dry_run: bool) -> anyhow::Result<()> {
         let cmd = cli();
         let schema = build_publish_schema(&cmd).unwrap();
         let mut argv = vec![
@@ -1789,8 +1805,8 @@ mod tests {
             YesFlags::default(),
             &EnvironmentOptions::default(),
             DryRunOptions {
-                enabled: true,
-                json: true,
+                enabled: dry_run,
+                json: dry_run,
                 allow_new_database: false,
             },
             io,
@@ -1814,6 +1830,17 @@ mod tests {
                 "{server}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn normal_publish_stops_at_the_guard_before_any_file_or_request() {
+        let io = FakeIo::answering_compatible();
+        let error = dispatch_mode(&io, Some("token"), &["-s", "http://127.0.0.1:3000", "db"], false)
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("normal publish was reached"), "{error:#}");
+        assert!(io.sent().is_empty());
     }
 
     #[tokio::test]

@@ -131,10 +131,30 @@ pub async fn exec_with_argstring(
     dotnet_version: Option<u8>,
 ) -> Result<(PathBuf, &'static str), anyhow::Error> {
     let argv = exec_with_argstring_argv(project_path, arg_string);
+    let arg_matches = cli().get_matches_from(argv);
+    exec_with_matches(&arg_matches, native_aot, dotnet_version)
+}
+
+/// Like [`exec_with_argstring`], but bad options are an error instead of printed help or usage and an
+/// exit, so a caller that must report its own result (`publish --dry-run`) can.
+pub async fn try_exec_with_argstring(
+    project_path: &Path,
+    arg_string: &str,
+    native_aot: bool,
+    dotnet_version: Option<u8>,
+) -> Result<(PathBuf, &'static str), anyhow::Error> {
+    let argv = exec_with_argstring_argv(project_path, arg_string);
     let arg_matches = cli()
         .try_get_matches_from(argv)
         .map_err(|e| anyhow::anyhow!("invalid --build-options: {}", e.render()))?;
+    exec_with_matches(&arg_matches, native_aot, dotnet_version)
+}
 
+fn exec_with_matches(
+    arg_matches: &clap::ArgMatches,
+    native_aot: bool,
+    dotnet_version: Option<u8>,
+) -> Result<(PathBuf, &'static str), anyhow::Error> {
     let module_path = arg_matches
         .get_one::<PathBuf>("module_path")
         .cloned()
@@ -194,8 +214,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn build_options_help_is_an_error_not_output_and_exit() {
-        let error = super::exec_with_argstring(Path::new("project"), "--help", false, None)
+    async fn dry_run_build_options_help_is_an_error_not_output_and_exit() {
+        let error = super::try_exec_with_argstring(Path::new("project"), "--help", false, None)
             .await
             .unwrap_err();
 

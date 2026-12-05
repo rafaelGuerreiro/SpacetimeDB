@@ -210,11 +210,11 @@ pub(super) async fn load(program: Program, env_config: Option<&serde_json::Value
         wasm_file,
         js_file,
     } = program;
-    let (path_to_program, host_type) = super::build_program(build, wasm_file, js_file)
+    let (path_to_program, host_type) = super::build_program(build, wasm_file, js_file, true)
         .await
         .map_err(LocalFailure::Build)?;
     let program_bytes = environment::read_program(&path_to_program).map_err(LocalFailure::Setup)?;
-    let module_schema = environment::inspect(&program_bytes, host_type)
+    let module_schema = crate::schema_extract::inspect_marking_rejection(&program_bytes, host_type)
         .await
         .map_err(LocalFailure::Inspect)?;
     let environment = environment::resolve(module_schema.environment(), env_config, |key| std::env::var_os(key))
@@ -429,7 +429,7 @@ mod tests {
         for check in [
             status(StatusCode::UNAUTHORIZED, "no"),
             status(StatusCode::FORBIDDEN, "no"),
-            status(StatusCode::BAD_GATEWAY, "upstream"),
+            status(StatusCode::BAD_GATEWAY, "bad gateway"),
             status(StatusCode::INTERNAL_SERVER_ERROR, "unable to lock database"),
             status(StatusCode::INTERNAL_SERVER_ERROR, ""),
             PreCheck::Failed("connection refused".into()),

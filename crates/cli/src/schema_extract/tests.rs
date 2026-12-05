@@ -193,6 +193,7 @@ async fn timeout_and_caller_drop_produce_positive_wait_receipts() {
                 started: Some(started),
                 reaped: Some(reaped),
             },
+            false,
         ));
         assert!(
             tokio::time::timeout(Duration::from_secs(5), started_receipt)
@@ -227,4 +228,25 @@ fn only_an_inspector_error_exit_is_a_module_rejection() {
         !inspector_rejected(std::process::ExitStatus::from_raw(9)),
         "killed by SIGKILL"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rejection_is_marked_only_when_asked_for() {
+    let (_dir, extractor) = inspector(&format!(
+        "[ \"${MODULE_REJECTED_EXIT_CODE_ENV}\" = {MODULE_REJECTED_EXIT_CODE} ] && exit {MODULE_REJECTED_EXIT_CODE}; exit 1"
+    ));
+    let run = |mark_rejection| {
+        inspect_observed(
+            extractor.clone(),
+            b"input".to_vec(),
+            "Wasm".into(),
+            Duration::from_secs(5),
+            Observation::default(),
+            mark_rejection,
+        )
+    };
+
+    assert!(is_module_rejection(&run(true).await.unwrap_err()));
+    assert!(!is_module_rejection(&run(false).await.unwrap_err()));
 }

@@ -17,10 +17,12 @@ use tokio::io::AsyncReadExt;
 #[error("{0}")]
 pub(crate) struct ModuleRejected(String);
 
-/// The inspector's exit status for a module it refuses; keep in sync with `spacetimedb-standalone`.
-/// Its panic hook exits with 1 and a killed process has no status, so neither can be mistaken
-/// for a refused module.
+/// The exit status a dry run asks the inspector to use for a module it refuses. The standalone
+/// panic hook exits with 1 and a killed process has no status, so neither can be mistaken for a
+/// refused module. An inspector that predates the variable ignores it and exits with 1, which
+/// the dry run reports as an inspector failure rather than an invalid module.
 const MODULE_REJECTED_EXIT_CODE: i32 = 65;
+const MODULE_REJECTED_EXIT_CODE_ENV: &str = "SPACETIMEDB_EXTRACT_SCHEMA_REJECTION_EXIT_CODE";
 
 fn inspector_rejected(status: std::process::ExitStatus) -> bool {
     status.code() == Some(MODULE_REJECTED_EXIT_CODE)
@@ -113,13 +115,27 @@ pub(crate) async fn inspect(program: &[u8], host_type: &str) -> anyhow::Result<M
     inspect_with(extractor, program.to_vec(), host_type.to_owned(), INSPECT_TIMEOUT).await
 }
 
+/// Like [`inspect`], but a module the inspector refuses fails with [`ModuleRejected`].
+pub(crate) async fn inspect_marking_rejection(program: &[u8], host_type: &str) -> anyhow::Result<ModuleDef> {
+    let extractor = extractor_path()?;
+    inspect_observed(
+        extractor,
+        program.to_vec(),
+        host_type.to_owned(),
+        INSPECT_TIMEOUT,
+        Observation::default(),
+        true,
+    )
+    .await
+}
+
 pub(crate) async fn inspect_with(
     extractor: PathBuf,
     program: Vec<u8>,
     host_type: String,
     deadline: Duration,
 ) -> anyhow::Result<ModuleDef> {
-    inspect_observed(extractor, program, host_type, deadline, Observation::default()).await
+    inspect_observed(extractor, program, host_type, deadline, Observation::default(), false).await
 }
 
 #[derive(Default)]
@@ -160,6 +176,7 @@ async fn inspect_observed(
     host_type: String,
     deadline: Duration,
     mut observation: Observation,
+    mark_rejection: bool,
 ) -> anyhow::Result<ModuleDef> {
     let (mut send, mut recv) = tokio::sync::oneshot::channel();
     // This owner retains the child and private file until actual reaping, even
@@ -182,6 +199,9 @@ async fn inspect_observed(
                 .stderr(Stdio::piped())
                 .kill_on_drop(true);
             configure_inspector_environment(&mut command);
+            if mark_rejection {
+                command.env(MODULE_REJECTED_EXIT_CODE_ENV, MODULE_REJECTED_EXIT_CODE.to_string());
+            }
             let mut child = command.spawn().context("Cannot start local module schema inspection")?;
             observation.started(child.id());
             let mut output = Vec::new();
@@ -221,10 +241,10 @@ async fn inspect_observed(
                             "Local module schema inspection failed{}",
                             inspector_diagnostics(&diagnostics)
                         );
-                        return Err(if inspector_rejected(status) {
+                        return Err(if mark_rejection && inspector_rejected(status) {
                             anyhow::Error::from(ModuleRejected(message))
                         } else {
-                            anyhow::anyhow!("{message} ({status})")
+                            anyhow::anyhow!(message)
                         });
                     }
                     Ok(())

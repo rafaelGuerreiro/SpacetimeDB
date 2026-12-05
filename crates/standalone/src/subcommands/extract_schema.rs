@@ -44,11 +44,21 @@ impl HostType {
     }
 }
 
-/// The exit status for a module that `extract_schema` refuses. The process-wide panic hook exits
-/// with 1 and a killed process has no status, so callers need a status of their own to tell a
-/// refused module from a crashed inspector. `spacetimedb-cli` reads the same value in
-/// `schema_extract.rs`.
-pub const MODULE_REJECTED_EXIT_CODE: i32 = 65;
+/// A caller sets this to the exit status it wants for a refused module, to tell it from a crashed
+/// inspector (the panic hook exits with 1). Without it a refused module is an ordinary error.
+const REJECTION_EXIT_CODE_ENV: &str = "SPACETIMEDB_EXTRACT_SCHEMA_REJECTION_EXIT_CODE";
+
+fn rejection_exit_code() -> anyhow::Result<Option<i32>> {
+    let Some(value) = std::env::var_os(REJECTION_EXIT_CODE_ENV) else {
+        return Ok(None);
+    };
+    let code = value
+        .to_str()
+        .and_then(|value| value.parse::<u8>().ok())
+        .filter(|code| *code >= 2)
+        .with_context(|| format!("{REJECTION_EXIT_CODE_ENV} must be an exit status from 2 to 255, got {value:?}"))?;
+    Ok(Some(code.into()))
+}
 
 pub fn cli() -> clap::Command {
     Args::command()
@@ -56,6 +66,7 @@ pub fn cli() -> clap::Command {
 
 pub async fn exec(args: &ArgMatches) -> anyhow::Result<()> {
     let args = Args::from_arg_matches(args)?;
+    let rejection_exit_code = rejection_exit_code()?;
 
     let host_type = match args.host_type {
         Some(x) => x,
@@ -74,8 +85,11 @@ pub async fn exec(args: &ArgMatches) -> anyhow::Result<()> {
     let module_def = match extract_schema(program_bytes.into(), host_type.into()).await {
         Ok(module_def) => module_def,
         Err(e) => {
+            let Some(code) = rejection_exit_code else {
+                return Err(e);
+            };
             eprintln!("Error: {e:?}");
-            std::process::exit(MODULE_REJECTED_EXIT_CODE);
+            std::process::exit(code);
         }
     };
 
