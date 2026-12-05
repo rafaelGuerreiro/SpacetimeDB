@@ -1,3 +1,4 @@
+mod dry_run;
 mod environment;
 #[cfg(test)]
 mod wire_tests;
@@ -23,7 +24,9 @@ use crate::spacetime_config::{
     find_and_load_with_env, find_and_load_with_env_from, CommandConfig, CommandSchema, CommandSchemaBuilder,
     FlatTarget, Key, LoadedConfig, SpacetimeConfig,
 };
-use crate::util::{add_auth_header_opt, get_auth_header, strip_verbatim_prefix, AuthHeader, ResponseExt};
+use crate::util::{
+    add_auth_header_opt, auth_header_from_saved_token, get_auth_header, strip_verbatim_prefix, AuthHeader, ResponseExt,
+};
 use crate::util::{decode_identity, YesOrNo};
 use crate::{build, common_args};
 
@@ -108,6 +111,9 @@ pub fn build_publish_schema(command: &clap::Command) -> Result<CommandSchema, an
         .key(Key::new("native_aot").module_specific())
         .key(Key::new("dotnet_version").module_specific())
         .exclude("clear-database")
+        .exclude("dry_run")
+        .exclude("allow_new_database")
+        .exclude("json")
         .exclude("yes")
         .exclude("no_config")
         .exclude("env")
@@ -291,6 +297,27 @@ i.e. only lowercase ASCII letters and numbers, separated by dashes."),
         )
         .arg(common_args::server()
                 .help("The nickname, domain name or URL of the server to host the database."),
+        )
+        .arg(
+            Arg::new("dry_run")
+                .long("dry-run")
+                .action(SetTrue)
+                .conflicts_with_all(["clear-database", "break_clients", "env_only", "unset_env", "replace_env", "num_replicas", "parent", "organization"])
+                .help("Build and check the module against the existing database without publishing. Exits 0 if compatible, 1 if invalid, 2 if publishing would need --delete-data, 3 if the database does not exist, 4 on any other failure.")
+        )
+        .arg(
+            Arg::new("allow_new_database")
+                .long("allow-new-database")
+                .action(SetTrue)
+                .requires("dry_run")
+                .help("With --dry-run, exit 0 instead of 3 when the database does not exist yet.")
+        )
+        .arg(
+            Arg::new("json")
+                .long("json")
+                .action(SetTrue)
+                .requires("dry_run")
+                .help("With --dry-run, print the result as one JSON object on stdout.")
         )
         .arg(
             Arg::new("yes")
@@ -511,6 +538,10 @@ pub async fn exec_with_options(
         )
     };
 
+    if args.get_flag("dry_run") {
+        crate::tasks::reserve_stdout();
+    }
+
     let clear_database = args
         .get_one::<ClearMode>("clear-database")
         .copied()
@@ -527,8 +558,27 @@ pub async fn exec_with_options(
         clear_database,
         yes,
         &environment_options,
+        DryRunOptions::from_args(args),
+        &RealIo::new()?,
     )
     .await
+}
+
+#[derive(Clone, Copy, Default)]
+struct DryRunOptions {
+    enabled: bool,
+    json: bool,
+    allow_new_database: bool,
+}
+
+impl DryRunOptions {
+    fn from_args(args: &ArgMatches) -> Self {
+        Self {
+            enabled: args.get_flag("dry_run"),
+            json: args.get_flag("json"),
+            allow_new_database: args.get_flag("allow_new_database"),
+        }
+    }
 }
 
 pub async fn exec_from_entry(
@@ -555,10 +605,13 @@ pub async fn exec_from_entry(
         clear_database,
         yes,
         &EnvironmentOptions::default(),
+        DryRunOptions::default(),
+        &RealIo::new()?,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_publish_configs<'a>(
     config: &mut Config,
     publish_configs: Vec<CommandConfig<'a>>,
@@ -567,7 +620,16 @@ async fn execute_publish_configs<'a>(
     clear_database: ClearMode,
     yes: YesFlags,
     environment_options: &EnvironmentOptions,
+    dry_run: DryRunOptions,
+    io: &impl Io,
 ) -> Result<(), anyhow::Error> {
+    if !dry_run.enabled {
+        io.enter_normal_publish()?;
+    }
+    ensure!(
+        !dry_run.enabled || publish_configs.len() == 1,
+        "--dry-run checks one database at a time; pass the database name or identity to select a single target"
+    );
     // Execute publish for each config
     for command_config in publish_configs {
         // Get values using command_config.get_one() which merges CLI + config
@@ -602,7 +664,7 @@ async fn execute_publish_configs<'a>(
             })
         };
 
-        if using_config {
+        if using_config && !dry_run.enabled {
             if let Some(path_to_project) = path_to_project.as_ref() {
                 println!(
                     "Publishing module {} to database '{}'",
@@ -616,7 +678,14 @@ async fn execute_publish_configs<'a>(
                 );
             }
         }
-        let database_host = config.get_host_url(server)?;
+        let database_host = match config.get_host_url(server) {
+            Ok(host) => host,
+            Err(e) if dry_run.enabled => {
+                let report = dry_run::Report::unresolved_host(name_or_identity.unwrap_or_default(), server, &e);
+                return dry_run::finish(&report, dry_run.json, dry_run.allow_new_database);
+            }
+            Err(e) => return Err(e),
+        };
         let build_options = command_config
             .get_one::<String>("build_options")?
             .unwrap_or_else(String::new);
@@ -634,6 +703,39 @@ async fn execute_publish_configs<'a>(
             parse_optional_dotnet_version(dotnet_version.as_deref())?
         };
 
+        if dry_run.enabled {
+            let report = match dry_run_database(name_or_identity, parent, path_to_project.as_deref()) {
+                Err(e) => dry_run::Report::unusable_setup(name_or_identity.unwrap_or_default(), &database_host, &e),
+                Ok(database) => {
+                    let program = dry_run::Program {
+                        build: BuildInput {
+                            project: path_to_project,
+                            build_options,
+                            native_aot,
+                            dotnet_version,
+                        },
+                        wasm_file,
+                        js_file,
+                    };
+                    let auth_header = auth_header_from_saved_token(config, anon_identity);
+                    dry_run::check(
+                        io,
+                        dry_run::Target {
+                            host: &database_host,
+                            database,
+                            anon_identity,
+                            auth_header,
+                            program,
+                            env_config: command_config.get_config_value("env"),
+                            json: dry_run.json,
+                        },
+                    )
+                    .await
+                }
+            };
+            return dry_run::finish(&report, dry_run.json, dry_run.allow_new_database);
+        }
+
         // If the user didn't specify an identity and we didn't specify an anonymous identity, then
         // we want to use the default identity
         // TODO(jdetter): We should maybe have some sort of user prompt here for them to be able to
@@ -642,34 +744,17 @@ async fn execute_publish_configs<'a>(
 
         let (name_or_identity, parent) = validate_name_and_parent(name_or_identity, parent)?;
 
-        if let Some(path_to_project) = path_to_project.as_ref()
-            && !path_to_project.exists()
-        {
-            return Err(anyhow::anyhow!(
-                "Project path does not exist: {}",
-                path_to_project.display()
-            ));
-        }
+        ensure_project_path_exists(path_to_project.as_deref())?;
 
         // Decide program file path and read program.
         // Optionally build the program.
-        let (path_to_program, host_type) = if let Some(path) = wasm_file {
-            println!("(WASM) Skipping build. Instead we are publishing {}", path.display());
-            (path.clone(), "Wasm")
-        } else if let Some(path) = js_file {
-            println!("(JS) Skipping build. Instead we are publishing {}", path.display());
-            (path.clone(), "Js")
-        } else {
-            build::exec_with_argstring(
-                path_to_project
-                    .as_ref()
-                    .expect("path_to_project must exist when publishing from source"),
-                &build_options,
-                native_aot,
-                dotnet_version,
-            )
-            .await?
+        let build_input = BuildInput {
+            project: path_to_project,
+            build_options,
+            native_aot,
+            dotnet_version,
         };
+        let (path_to_program, host_type) = build_program(build_input, wasm_file, js_file, false).await?;
         let program_bytes = environment::read_program(&path_to_program)?;
         let module_schema = environment::inspect(&program_bytes, host_type).await?;
         let environment = environment::resolve(
@@ -787,20 +872,7 @@ async fn execute_publish_configs<'a>(
                 }
             }
             PublishResult::PermissionDenied { name } => {
-                if anon_identity {
-                    anyhow::bail!("You need to be logged in as the owner of {name} to publish to {name}",);
-                }
-                // If we're not in the `anon_identity` case, then we have already forced the user to log in above (using `get_auth_header`), so this should be safe to unwrap.
-                let token = config.spacetimedb_token().unwrap();
-                let identity = decode_identity(token)?;
-                //TODO(jdetter): Have a nice name generator here, instead of using some abstract characters
-                // we should perhaps generate fun names like 'green-fire-dragon' instead
-                let suggested_tld: String = identity.chars().take(12).collect();
-                return Err(anyhow::anyhow!(
-                    "The database {name} is not registered to the identity you provided.\n\
-                    We suggest you push to either a domain owned by you, or a new domain like:\n\
-                    \tspacetime publish {suggested_tld}\n",
-                ));
+                return Err(permission_denied(config, anon_identity, &name));
             }
             PublishResult::EnvironmentError(EnvironmentPublishError::MissingRequiredEnvironment { keys }) => {
                 anyhow::bail!("Missing required environment variable(s) {keys:?}")
@@ -810,6 +882,130 @@ async fn execute_publish_configs<'a>(
     }
 
     Ok(())
+}
+
+/// Everything a dry run does outside the process: sending requests and loading the module.
+/// Tests replace it to list the requests a flow makes.
+trait Io {
+    /// Called once on entry to a normal publish, before it can probe the disk, read a file or open a connection.
+    /// Tests fail here so a dry run that falls through cannot touch the disk or the network.
+    fn enter_normal_publish(&self) -> anyhow::Result<()>;
+    async fn execute(&self, request: reqwest::Request) -> reqwest::Result<reqwest::Response>;
+    async fn load(
+        &self,
+        program: dry_run::Program,
+        env_config: Option<&serde_json::Value>,
+    ) -> Result<dry_run::Loaded, dry_run::LocalFailure>;
+}
+
+struct RealIo {
+    client: reqwest::Client,
+}
+
+impl RealIo {
+    fn new() -> anyhow::Result<Self> {
+        // The body contains secrets. Never replay it to a redirect destination.
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        Ok(Self { client })
+    }
+}
+
+impl Io for RealIo {
+    fn enter_normal_publish(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    async fn execute(&self, request: reqwest::Request) -> reqwest::Result<reqwest::Response> {
+        self.client.execute(request).await
+    }
+
+    async fn load(
+        &self,
+        program: dry_run::Program,
+        env_config: Option<&serde_json::Value>,
+    ) -> Result<dry_run::Loaded, dry_run::LocalFailure> {
+        dry_run::load(program, env_config).await
+    }
+}
+
+struct BuildInput {
+    project: Option<PathBuf>,
+    build_options: String,
+    native_aot: bool,
+    dotnet_version: Option<u8>,
+}
+
+async fn build_program(
+    build: BuildInput,
+    wasm_file: Option<PathBuf>,
+    js_file: Option<PathBuf>,
+    dry_run: bool,
+) -> anyhow::Result<(PathBuf, &'static str)> {
+    if let Some(path) = wasm_file {
+        crate::tasks::progress(format!(
+            "(WASM) Skipping build. Instead we are publishing {}",
+            path.display()
+        ));
+        return Ok((path, "Wasm"));
+    }
+    if let Some(path) = js_file {
+        crate::tasks::progress(format!(
+            "(JS) Skipping build. Instead we are publishing {}",
+            path.display()
+        ));
+        return Ok((path, "Js"));
+    }
+    let project = build
+        .project
+        .as_ref()
+        .expect("path_to_project must exist when publishing from source");
+    if dry_run {
+        return build::try_exec_with_argstring(project, &build.build_options, build.native_aot, build.dotnet_version)
+            .await;
+    }
+    build::exec_with_argstring(project, &build.build_options, build.native_aot, build.dotnet_version).await
+}
+
+fn ensure_project_path_exists(path_to_project: Option<&std::path::Path>) -> anyhow::Result<()> {
+    if let Some(path_to_project) = path_to_project
+        && !path_to_project.exists()
+    {
+        anyhow::bail!("Project path does not exist: {}", path_to_project.display());
+    }
+    Ok(())
+}
+
+fn dry_run_database<'a>(
+    name_or_identity: Option<&'a str>,
+    parent: Option<&'a str>,
+    path_to_project: Option<&std::path::Path>,
+) -> anyhow::Result<&'a str> {
+    let (database, _) = validate_name_and_parent(name_or_identity, parent)?;
+    ensure_project_path_exists(path_to_project)?;
+    database.context("--dry-run requires a database name or identity")
+}
+
+/// Reads the token from `config` now: a first-time login saves it after the caller started.
+fn permission_denied(config: &Config, anon_identity: bool, name: &impl std::fmt::Display) -> anyhow::Error {
+    if anon_identity {
+        return anyhow::anyhow!("You need to be logged in as the owner of {name} to publish to {name}");
+    }
+    // If we're not in the `anon_identity` case, then we have already forced the user to log in above (using `get_auth_header`), so this should be safe to unwrap.
+    let token = config.spacetimedb_token().unwrap();
+    let identity = match decode_identity(token) {
+        Ok(identity) => identity,
+        Err(e) => return e,
+    };
+    //TODO(jdetter): Have a nice name generator here, instead of using some abstract characters
+    // we should perhaps generate fun names like 'green-fire-dragon' instead
+    let suggested_tld: String = identity.chars().take(12).collect();
+    anyhow::anyhow!(
+        "The database {name} is not registered to the identity you provided.\n\
+        We suggest you push to either a domain owned by you, or a new domain like:\n\
+        \tspacetime publish {suggested_tld}\n",
+    )
 }
 
 fn default_publish_module_path(current_dir: &std::path::Path) -> PathBuf {
@@ -965,9 +1161,7 @@ async fn call_pre_publish(
 ) -> Result<Option<PrePublishResult>, anyhow::Error> {
     let mut builder = client.post(format!("{database_host}/v1/database/{domain}/pre_publish"));
     let style: PrettyPrintStyle = pretty_print_style_from_env();
-    builder = builder
-        .query(&[("pretty_print_style", style)])
-        .query(&[("host_type", host_type)]);
+    builder = builder.query(&[("style", style)]).query(&[("host_type", host_type)]);
 
     builder = add_auth_header_opt(builder, auth_header);
 
@@ -995,6 +1189,8 @@ async fn call_pre_publish(
 mod tests {
     use pretty_assertions::assert_matches;
     use spacetimedb_lib::Identity;
+    use spacetimedb_paths::cli::CliTomlPath;
+    use spacetimedb_paths::FromPathUnchecked;
     use std::collections::HashMap;
 
     use super::*;
@@ -1498,6 +1694,199 @@ mod tests {
     fn test_yes_flag_invalid_value_errors() {
         let result = cli().try_get_matches_from(vec!["publish", "--yes=bogus"]);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_dry_run_conflicts_with_flags_that_change_the_database() {
+        for flag in [
+            "--delete-data",
+            "--break-clients",
+            "--env-only",
+            "--replace-env",
+            "--unset-env=KEY",
+            "--num-replicas=2",
+            "--parent=p",
+            "--organization=o",
+        ] {
+            assert!(
+                cli().try_get_matches_from(["publish", "--dry-run", flag]).is_err(),
+                "--dry-run accepted {flag}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_dry_run_modifiers_require_dry_run() {
+        assert!(cli().try_get_matches_from(["publish", "--json"]).is_err());
+        assert!(cli().try_get_matches_from(["publish", "--allow-new-database"]).is_err());
+        assert!(cli()
+            .try_get_matches_from(["publish", "--dry-run", "--json", "--allow-new-database", "db"])
+            .is_ok());
+    }
+
+    /// Stands in for the network and the build: records every request and answers each with `answer`.
+    struct FakeIo {
+        sent: std::sync::Mutex<Vec<(reqwest::Method, String)>>,
+        answer: String,
+    }
+
+    impl FakeIo {
+        fn answering_compatible() -> Self {
+            let plan =
+                PrePublishResult::AutoMigrate(spacetimedb_client_api_messages::name::PrePublishAutoMigrateResult {
+                    migrate_plan: "plan".into(),
+                    break_clients: false,
+                    token: spacetimedb_lib::Hash::ZERO,
+                    major_version_upgrade: false,
+                });
+            Self {
+                sent: Default::default(),
+                answer: serde_json::to_string(&plan).unwrap(),
+            }
+        }
+
+        fn sent(&self) -> Vec<(reqwest::Method, String)> {
+            self.sent.lock().unwrap().clone()
+        }
+    }
+
+    impl Io for FakeIo {
+        fn enter_normal_publish(&self) -> anyhow::Result<()> {
+            anyhow::bail!("normal publish was reached")
+        }
+
+        async fn execute(&self, request: reqwest::Request) -> reqwest::Result<reqwest::Response> {
+            self.sent
+                .lock()
+                .unwrap()
+                .push((request.method().clone(), request.url().path().to_owned()));
+            Ok(reqwest::Response::from(
+                http::Response::builder()
+                    .status(200)
+                    .header("content-type", "application/json")
+                    .body(self.answer.clone())
+                    .unwrap(),
+            ))
+        }
+
+        async fn load(
+            &self,
+            _program: dry_run::Program,
+            _env_config: Option<&serde_json::Value>,
+        ) -> Result<dry_run::Loaded, dry_run::LocalFailure> {
+            Ok(dry_run::Loaded {
+                program_bytes: vec![0],
+                host_type: "Wasm",
+            })
+        }
+    }
+
+    /// Runs the production dispatch for `spacetime publish <args>` against `io`, with a login unless `token` is empty.
+    async fn dispatch(io: &FakeIo, token: Option<&str>, args: &[&str]) -> anyhow::Result<()> {
+        dispatch_mode(io, token, args, true).await
+    }
+
+    async fn dispatch_mode(io: &FakeIo, token: Option<&str>, args: &[&str], dry_run: bool) -> anyhow::Result<()> {
+        let cmd = cli();
+        let schema = build_publish_schema(&cmd).unwrap();
+        let mut argv = vec!["publish", "--no-config"];
+        if !args.contains(&"--env-only") {
+            argv.extend(["--bin-path", "module.wasm"]);
+        }
+        if dry_run {
+            argv.extend(["--dry-run", "--json"]);
+        }
+        argv.extend_from_slice(args);
+        let matches = cmd.get_matches_from(argv);
+        let command_config = CommandConfig::new(&schema, HashMap::new(), &matches).unwrap();
+        let mut config = Config::new_with_localhost(CliTomlPath::from_path_unchecked("/nonexistent/cli.toml"));
+        if let Some(token) = token {
+            config.set_spacetimedb_token(token.to_owned());
+        }
+        execute_publish_configs(
+            &mut config,
+            vec![command_config],
+            false,
+            None,
+            ClearMode::Never,
+            yes_flags_from_args(&matches),
+            &EnvironmentOptions::from_args(&matches).unwrap(),
+            DryRunOptions::from_args(&matches),
+            io,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn dry_run_dispatch_sends_one_pre_publish_post_and_then_stops() {
+        for (server, prefix) in [
+            ("http://127.0.0.1:3000", ""),
+            ("http://127.0.0.1:3000/", ""),
+            ("http://127.0.0.1:3000/base/path", "/base/path"),
+        ] {
+            let io = FakeIo::answering_compatible();
+            dispatch(&io, Some("token"), &["-s", server, "db"]).await.unwrap();
+
+            assert_eq!(
+                io.sent(),
+                [(reqwest::Method::POST, format!("{prefix}/v1/database/db/pre_publish"))],
+                "{server}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn normal_publish_stops_at_the_guard_before_any_file_or_request() {
+        // An alias nothing configures, so a dispatch that gets past the guard fails without any network I/O.
+        let server = ["-s", "unconfigured-server"];
+        for extra in [&["db"][..], &["--env-only", "db"]] {
+            let io = FakeIo::answering_compatible();
+            let args: Vec<&str> = server.iter().chain(extra).copied().collect();
+            let error = dispatch_mode(&io, Some("token"), &args, false).await.unwrap_err();
+
+            assert!(
+                error.to_string().contains("normal publish was reached"),
+                "{args:?}: {error:#}"
+            );
+            assert!(io.sent().is_empty(), "{args:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn dry_run_dispatch_without_login_anonymous_or_a_clean_url_sends_nothing() {
+        let cases: [(Option<&str>, &[&str]); 3] = [
+            (None, &["-s", "http://127.0.0.1:3000", "db"]),
+            (Some("token"), &["-s", "http://127.0.0.1:3000", "--anonymous", "db"]),
+            (Some("token"), &["-s", "http://127.0.0.1:3000/?x=1", "db"]),
+        ];
+        for (token, args) in cases {
+            let io = FakeIo::answering_compatible();
+            let error = dispatch(&io, token, args).await.unwrap_err();
+
+            assert!(io.sent().is_empty(), "{args:?}: {:?}", io.sent());
+            let exit = error.downcast_ref::<crate::ExitWithCode>().expect("exits with a code");
+            assert_eq!(
+                format!("{exit:?}"),
+                format!("{:?}", crate::ExitWithCode(std::process::ExitCode::from(4)))
+            );
+        }
+    }
+
+    #[test]
+    fn permission_denied_reads_the_token_saved_by_a_first_time_login() {
+        let mut config = Config::new_with_localhost(CliTomlPath::from_path_unchecked("/nonexistent/cli.toml"));
+        assert!(config.spacetimedb_token().is_none());
+        config.set_spacetimedb_token("not-a-jwt".to_owned());
+
+        let error = permission_denied(&config, false, &"db");
+
+        assert!(
+            error.to_string().contains("does not look like a JSON web token"),
+            "{error:#}"
+        );
+        assert!(permission_denied(&config, true, &"db")
+            .to_string()
+            .contains("logged in as the owner"));
     }
 
     #[test]

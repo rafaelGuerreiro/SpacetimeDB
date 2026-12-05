@@ -27,6 +27,7 @@ impl std::fmt::Display for Source {
 }
 
 // Deliberately no Debug: values are credentials, not diagnostics.
+#[derive(Default)]
 pub(super) struct Resolved {
     pub values: BTreeMap<String, String>,
     pub sources: BTreeMap<String, Source>,

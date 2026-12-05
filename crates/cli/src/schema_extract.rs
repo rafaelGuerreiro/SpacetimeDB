@@ -12,6 +12,31 @@ use std::{
 };
 use tokio::io::AsyncReadExt;
 
+/// The inspector ran and refused the module, as opposed to failing to run at all.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct ModuleRejected(String);
+
+/// The exit status a dry run asks the inspector to use for a module it refuses. The standalone
+/// panic hook exits with 1 and a killed process has no status, so neither can be mistaken for a
+/// refused module. An inspector that predates the variable ignores it and exits with 1, which
+/// the dry run reports as an inspector failure rather than an invalid module.
+const MODULE_REJECTED_EXIT_CODE: i32 = 65;
+const MODULE_REJECTED_EXIT_CODE_ENV: &str = "SPACETIMEDB_EXTRACT_SCHEMA_REJECTION_EXIT_CODE";
+
+fn inspector_rejected(status: std::process::ExitStatus) -> bool {
+    status.code() == Some(MODULE_REJECTED_EXIT_CODE)
+}
+
+pub(crate) fn is_module_rejection(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<ModuleRejected>())
+}
+
+#[cfg(test)]
+pub(crate) fn module_rejected(message: &str) -> anyhow::Error {
+    ModuleRejected(message.to_owned()).into()
+}
+
 fn extractor_path() -> anyhow::Result<PathBuf> {
     std::env::var_os("SPACETIMEDB_SCHEMA_EXTRACTOR")
         .map(PathBuf::from)
@@ -90,13 +115,27 @@ pub(crate) async fn inspect(program: &[u8], host_type: &str) -> anyhow::Result<M
     inspect_with(extractor, program.to_vec(), host_type.to_owned(), INSPECT_TIMEOUT).await
 }
 
+/// Like [`inspect`], but a module the inspector refuses fails with [`ModuleRejected`].
+pub(crate) async fn inspect_marking_rejection(program: &[u8], host_type: &str) -> anyhow::Result<ModuleDef> {
+    let extractor = extractor_path()?;
+    inspect_observed(
+        extractor,
+        program.to_vec(),
+        host_type.to_owned(),
+        INSPECT_TIMEOUT,
+        Observation::default(),
+        true,
+    )
+    .await
+}
+
 pub(crate) async fn inspect_with(
     extractor: PathBuf,
     program: Vec<u8>,
     host_type: String,
     deadline: Duration,
 ) -> anyhow::Result<ModuleDef> {
-    inspect_observed(extractor, program, host_type, deadline, Observation::default()).await
+    inspect_observed(extractor, program, host_type, deadline, Observation::default(), false).await
 }
 
 #[derive(Default)]
@@ -131,12 +170,43 @@ fn configure_inspector_environment(command: &mut tokio::process::Command) {
     }
 }
 
+fn inspector_command(
+    extractor: PathBuf,
+    module: &std::path::Path,
+    host_type: &str,
+    mark_rejection: bool,
+) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(extractor);
+    command
+        .arg("extract-schema")
+        .arg(module)
+        .arg("--host-type")
+        .arg(host_type.to_ascii_lowercase())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    configure_inspector_environment(&mut command);
+    if mark_rejection {
+        command.env(MODULE_REJECTED_EXIT_CODE_ENV, MODULE_REJECTED_EXIT_CODE.to_string());
+    }
+    command
+}
+
+fn inspector_failure(status: std::process::ExitStatus, mark_rejection: bool, message: String) -> anyhow::Error {
+    if mark_rejection && inspector_rejected(status) {
+        return ModuleRejected(message).into();
+    }
+    anyhow::anyhow!(message)
+}
+
 async fn inspect_observed(
     extractor: PathBuf,
     program: Vec<u8>,
     host_type: String,
     deadline: Duration,
     mut observation: Observation,
+    mark_rejection: bool,
 ) -> anyhow::Result<ModuleDef> {
     let (mut send, mut recv) = tokio::sync::oneshot::channel();
     // This owner retains the child and private file until actual reaping, even
@@ -148,17 +218,7 @@ async fn inspect_observed(
             tokio::fs::write(&module, program)
                 .await
                 .context("Cannot prepare module inspection input")?;
-            let mut command = tokio::process::Command::new(extractor);
-            command
-                .arg("extract-schema")
-                .arg(&module)
-                .arg("--host-type")
-                .arg(host_type.to_ascii_lowercase())
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true);
-            configure_inspector_environment(&mut command);
+            let mut command = inspector_command(extractor, &module, &host_type, mark_rejection);
             let mut child = command.spawn().context("Cannot start local module schema inspection")?;
             observation.started(child.id());
             let mut output = Vec::new();
@@ -193,11 +253,13 @@ async fn inspect_observed(
                     )?;
                     let status = child.wait().await.context("Cannot reap local module inspector")?;
                     observation.reaped(status);
-                    ensure!(
-                        status.success(),
-                        "Local module schema inspection failed{}",
-                        inspector_diagnostics(&diagnostics)
-                    );
+                    if !status.success() {
+                        let message = format!(
+                            "Local module schema inspection failed{}",
+                            inspector_diagnostics(&diagnostics)
+                        );
+                        return Err(inspector_failure(status, mark_rejection, message));
+                    }
                     Ok(())
                 }) => result.unwrap_or_else(|_| Err(anyhow::anyhow!("Local module schema inspection timed out"))),
             };
@@ -214,8 +276,11 @@ async fn inspect_observed(
             // Parser diagnostics may not echo the inspector's output.
             let SerdeWrapper::<RawModuleDef>(raw) = serde_json::from_slice(&output)
                 .map_err(|_| anyhow::anyhow!("Local module inspector returned invalid schema data"))?;
-            let schema = ModuleDef::try_from(raw)
-                .map_err(|errors| anyhow::anyhow!("Local module schema validation failed:\n{errors}"))?;
+            let schema = ModuleDef::try_from(raw).map_err(|errors| {
+                anyhow::Error::from(ModuleRejected(format!(
+                    "Local module schema validation failed:\n{errors}"
+                )))
+            })?;
             Ok(schema)
         }
         .await;

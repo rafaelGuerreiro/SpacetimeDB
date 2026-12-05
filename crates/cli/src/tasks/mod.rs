@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::util::{self, ModuleLanguage};
 
@@ -8,6 +9,34 @@ use self::javascript::build_javascript;
 use self::rust::build_rust;
 
 use duct::cmd;
+
+static STDOUT_RESERVED: AtomicBool = AtomicBool::new(false);
+
+/// Builds normally narrate on stdout. Callers that print a machine-readable result there
+/// (`publish --dry-run`) reserve it so none of that, including subprocess output, mixes in.
+pub(crate) fn reserve_stdout() {
+    STDOUT_RESERVED.store(true, Ordering::Relaxed);
+}
+
+pub(crate) fn stdout_reserved() -> bool {
+    STDOUT_RESERVED.load(Ordering::Relaxed)
+}
+
+pub(crate) fn progress(message: impl std::fmt::Display) {
+    if stdout_reserved() {
+        eprintln!("{message}");
+    } else {
+        println!("{message}");
+    }
+}
+
+pub(crate) fn narrate(expr: duct::Expression) -> duct::Expression {
+    if stdout_reserved() {
+        expr.stdout_to_stderr()
+    } else {
+        expr
+    }
+}
 
 // TODO: Replace the returned `&'static str` with a copy of `HostType` from core.
 pub fn build(
@@ -38,7 +67,7 @@ pub fn build(
         let mut wasm_path = output_path;
         eprintln!("Optimising module with wasm-opt...");
         let wasm_path_opt = wasm_path.with_extension("opt.wasm");
-        match cmd!("wasm-opt", "-all", "-g", "-O2", &wasm_path, "-o", &wasm_path_opt).run() {
+        match narrate(cmd!("wasm-opt", "-all", "-g", "-O2", &wasm_path, "-o", &wasm_path_opt)).run() {
             Ok(_) => wasm_path = wasm_path_opt,
             // Non-critical error for backward compatibility with users who don't have wasm-opt.
             Err(err) => {

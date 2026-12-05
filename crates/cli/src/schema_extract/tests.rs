@@ -193,6 +193,7 @@ async fn timeout_and_caller_drop_produce_positive_wait_receipts() {
                 started: Some(started),
                 reaped: Some(reaped),
             },
+            false,
         ));
         assert!(
             tokio::time::timeout(Duration::from_secs(5), started_receipt)
@@ -213,4 +214,54 @@ async fn timeout_and_caller_drop_produce_positive_wait_receipts() {
             .unwrap();
         assert!(!status.success());
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn only_an_inspector_error_exit_is_a_module_rejection() {
+    use std::os::unix::process::ExitStatusExt;
+    let exited = |code: i32| std::process::ExitStatus::from_raw(code << 8);
+    assert!(inspector_rejected(exited(65)));
+    assert!(!inspector_rejected(exited(1)), "the standalone panic hook exits with 1");
+    assert!(!inspector_rejected(exited(101)));
+    assert!(
+        !inspector_rejected(std::process::ExitStatus::from_raw(9)),
+        "killed by SIGKILL"
+    );
+}
+
+#[test]
+fn only_a_dry_run_asks_the_inspector_to_mark_a_rejection() {
+    let rejection_var = |mark_rejection| {
+        inspector_command(
+            "inspector".into(),
+            std::path::Path::new("module"),
+            "Wasm",
+            mark_rejection,
+        )
+        .as_std()
+        .get_envs()
+        .find(|(key, _)| *key == MODULE_REJECTED_EXIT_CODE_ENV)
+        .map(|(_, value)| value.map(|value| value.to_owned()))
+    };
+
+    assert_eq!(rejection_var(true), Some(Some("65".into())));
+    assert_eq!(rejection_var(false), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_refusal_is_only_marked_for_a_marked_run() {
+    use std::os::unix::process::ExitStatusExt;
+    let failure = |code: i32, mark_rejection| {
+        inspector_failure(
+            std::process::ExitStatus::from_raw(code << 8),
+            mark_rejection,
+            "failed".into(),
+        )
+    };
+
+    assert!(is_module_rejection(&failure(65, true)));
+    assert!(!is_module_rejection(&failure(65, false)));
+    assert!(!is_module_rejection(&failure(1, true)));
 }

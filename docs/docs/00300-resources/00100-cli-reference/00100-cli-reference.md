@@ -133,6 +133,9 @@ Publishing preserves unspecified environment values. Put an env map in spacetime
    If an organization is given, the organization member's permissions apply to the new database.
    An organization can only be set when a database is created, not when it is updated.
 * `-s`, `--server <SERVER>` — The nickname, domain name or URL of the server to host the database.
+* `--dry-run` — Build and check the module against the existing database without publishing. Exits 0 if compatible, 1 if invalid, 2 if publishing would need --delete-data, 3 if the database does not exist, 4 on any other failure.
+* `--allow-new-database` — With --dry-run, exit 0 instead of 3 when the database does not exist yet.
+* `--json` — With --dry-run, print the result as one JSON object on stdout.
 * `-y`, `--yes <YES>` — Skip confirmation prompts. With no value, defaults to 'all' (equivalent to --yes=all). To skip specific prompts, pass one or more of: all, remote, migrate, break-clients, skip-login, delete-data. Multiple values can be comma-separated (--yes=migrate,break-clients) or given via repeated flags (--yes=migrate --yes=break-clients). The value must be attached with '=' (so `--yes my-db` treats `my-db` as the database name).
 
   Possible values:
