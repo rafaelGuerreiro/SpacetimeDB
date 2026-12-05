@@ -170,6 +170,36 @@ fn configure_inspector_environment(command: &mut tokio::process::Command) {
     }
 }
 
+fn inspector_command(
+    extractor: PathBuf,
+    module: &std::path::Path,
+    host_type: &str,
+    mark_rejection: bool,
+) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(extractor);
+    command
+        .arg("extract-schema")
+        .arg(module)
+        .arg("--host-type")
+        .arg(host_type.to_ascii_lowercase())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    configure_inspector_environment(&mut command);
+    if mark_rejection {
+        command.env(MODULE_REJECTED_EXIT_CODE_ENV, MODULE_REJECTED_EXIT_CODE.to_string());
+    }
+    command
+}
+
+fn inspector_failure(status: std::process::ExitStatus, mark_rejection: bool, message: String) -> anyhow::Error {
+    if mark_rejection && inspector_rejected(status) {
+        return ModuleRejected(message).into();
+    }
+    anyhow::anyhow!(message)
+}
+
 async fn inspect_observed(
     extractor: PathBuf,
     program: Vec<u8>,
@@ -188,20 +218,7 @@ async fn inspect_observed(
             tokio::fs::write(&module, program)
                 .await
                 .context("Cannot prepare module inspection input")?;
-            let mut command = tokio::process::Command::new(extractor);
-            command
-                .arg("extract-schema")
-                .arg(&module)
-                .arg("--host-type")
-                .arg(host_type.to_ascii_lowercase())
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true);
-            configure_inspector_environment(&mut command);
-            if mark_rejection {
-                command.env(MODULE_REJECTED_EXIT_CODE_ENV, MODULE_REJECTED_EXIT_CODE.to_string());
-            }
+            let mut command = inspector_command(extractor, &module, &host_type, mark_rejection);
             let mut child = command.spawn().context("Cannot start local module schema inspection")?;
             observation.started(child.id());
             let mut output = Vec::new();
@@ -241,11 +258,7 @@ async fn inspect_observed(
                             "Local module schema inspection failed{}",
                             inspector_diagnostics(&diagnostics)
                         );
-                        return Err(if mark_rejection && inspector_rejected(status) {
-                            anyhow::Error::from(ModuleRejected(message))
-                        } else {
-                            anyhow::anyhow!(message)
-                        });
+                        return Err(inspector_failure(status, mark_rejection, message));
                     }
                     Ok(())
                 }) => result.unwrap_or_else(|_| Err(anyhow::anyhow!("Local module schema inspection timed out"))),

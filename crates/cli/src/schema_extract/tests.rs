@@ -230,30 +230,38 @@ fn only_an_inspector_error_exit_is_a_module_rejection() {
     );
 }
 
-#[cfg(unix)]
-#[tokio::test]
-async fn rejection_is_marked_only_when_asked_for() {
-    // The inspector runs with a cleared environment, so the variable can only come from the marking.
-    let (_dir, extractor) = inspector(&format!(
-        "echo \"rejection-var=${{{MODULE_REJECTED_EXIT_CODE_ENV}-unset}}\" >&2; \
-         [ \"${{{MODULE_REJECTED_EXIT_CODE_ENV}-}}\" = {MODULE_REJECTED_EXIT_CODE} ] && exit {MODULE_REJECTED_EXIT_CODE}; exit 1"
-    ));
-    let run = |mark_rejection| {
-        inspect_observed(
-            extractor.clone(),
-            b"input".to_vec(),
-            "Wasm".into(),
-            Duration::from_secs(5),
-            Observation::default(),
+#[test]
+fn only_a_dry_run_asks_the_inspector_to_mark_a_rejection() {
+    let rejection_var = |mark_rejection| {
+        inspector_command(
+            "inspector".into(),
+            std::path::Path::new("module"),
+            "Wasm",
             mark_rejection,
+        )
+        .as_std()
+        .get_envs()
+        .find(|(key, _)| *key == MODULE_REJECTED_EXIT_CODE_ENV)
+        .map(|(_, value)| value.map(|value| value.to_owned()))
+    };
+
+    assert_eq!(rejection_var(true), Some(Some("65".into())));
+    assert_eq!(rejection_var(false), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_refusal_is_only_marked_for_a_marked_run() {
+    use std::os::unix::process::ExitStatusExt;
+    let failure = |code: i32, mark_rejection| {
+        inspector_failure(
+            std::process::ExitStatus::from_raw(code << 8),
+            mark_rejection,
+            "failed".into(),
         )
     };
 
-    let marked = run(true).await.unwrap_err();
-    assert!(is_module_rejection(&marked), "{marked:#}");
-    assert!(format!("{marked:#}").contains("rejection-var=65"), "{marked:#}");
-
-    let unmarked = run(false).await.unwrap_err();
-    assert!(!is_module_rejection(&unmarked), "{unmarked:#}");
-    assert!(format!("{unmarked:#}").contains("rejection-var=unset"), "{unmarked:#}");
+    assert!(is_module_rejection(&failure(65, true)));
+    assert!(!is_module_rejection(&failure(65, false)));
+    assert!(!is_module_rejection(&failure(1, true)));
 }

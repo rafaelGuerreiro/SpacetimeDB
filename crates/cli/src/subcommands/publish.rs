@@ -1837,7 +1837,8 @@ mod tests {
 
     #[tokio::test]
     async fn normal_publish_stops_at_the_guard_before_any_file_or_request() {
-        let server = ["-s", "http://127.0.0.1:3000"];
+        // An alias nothing configures, so a dispatch that gets past the guard fails without any network I/O.
+        let server = ["-s", "unconfigured-server"];
         for extra in [&["db"][..], &["--env-only", "db"]] {
             let io = FakeIo::answering_compatible();
             let args: Vec<&str> = server.iter().chain(extra).copied().collect();
