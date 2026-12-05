@@ -17,7 +17,6 @@ use crate::config::Config;
 use crate::util::{get_auth_header, AuthHeader};
 use crate::ExitWithCode;
 
-/// What `publish` does after the local inspection.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Flow {
     /// Report the `/pre_publish` answer and return before any publish request is built.
@@ -59,7 +58,6 @@ impl Outcome {
     }
 }
 
-/// The host's answer to `/pre_publish`, before it is mapped to an [`Outcome`].
 pub(super) enum PreCheck {
     Plan(PrePublishResult),
     Status { status: StatusCode, body: String },
@@ -94,7 +92,7 @@ impl Report {
 
     fn with_reason(outcome: Outcome, database: &str, host: &str, reason: String) -> Self {
         Self {
-            reason: Some(reason),
+            reason: Some(reason.trim().to_owned()),
             ..Self::new(outcome, database, host)
         }
     }
@@ -190,7 +188,6 @@ pub(super) struct Input<'a> {
     pub json: bool,
 }
 
-/// Where the module comes from; building is part of the local validation.
 pub(super) struct Program {
     pub build: super::BuildInput,
     pub wasm_file: Option<PathBuf>,

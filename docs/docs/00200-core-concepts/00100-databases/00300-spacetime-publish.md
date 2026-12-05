@@ -100,6 +100,16 @@ spacetime publish <DATABASE_NAME> --delete-data
 
 ⚠️ **Warning:** This permanently deletes all data in your database!
 
+### Checking Before You Publish
+
+`--dry-run` builds the module and asks the host whether publishing it would work, without publishing anything:
+
+```bash
+spacetime publish --dry-run <DATABASE_NAME>
+```
+
+The exit code tells a script what a real publish would do: `0` if the update is compatible, `1` if the module is invalid, `2` if it needs `--delete-data`, `3` if the database does not exist yet (`0` with `--allow-new-database`), and `4` if the check itself failed. Add `--json` to print the result as one JSON object. The check compares schemas only; it does not look at the rows in your database.
+
 ### Publishing Options
 
 For all available publishing options and flags, see the [`spacetime publish` CLI reference](../../00300-resources/00100-cli-reference/00100-cli-reference.md#spacetime-publish).

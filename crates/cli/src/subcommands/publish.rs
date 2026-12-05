@@ -919,6 +919,7 @@ async fn build_program(
         &build.build_options,
         build.native_aot,
         build.dotnet_version,
+        build.progress_to_stderr,
     )
     .await
 }
