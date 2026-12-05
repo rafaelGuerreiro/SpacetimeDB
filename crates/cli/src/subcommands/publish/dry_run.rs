@@ -19,7 +19,6 @@ use crate::ExitWithCode;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Flow {
-    /// Report the `/pre_publish` answer and return before any publish request is built.
     StopAfterPrePublish,
     Publish,
 }

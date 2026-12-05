@@ -884,7 +884,6 @@ struct BuildInput {
     progress_to_stderr: bool,
 }
 
-/// Build the module unless a precompiled file was given.
 async fn build_program(
     build: BuildInput,
     wasm_file: Option<PathBuf>,
