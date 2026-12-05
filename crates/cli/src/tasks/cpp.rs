@@ -16,14 +16,17 @@ fn run_command<S: AsRef<str>>(prog: &str, args: &[S], cwd: &Path) -> anyhow::Res
         let mut pieces: Vec<String> = Vec::with_capacity(1 + args.len());
         pieces.push(prog.to_string());
         pieces.extend(args.iter().map(|s| s.as_ref().to_string()));
-        duct::cmd("cmd", std::iter::once("/C").chain(pieces.iter().map(String::as_str)))
-            .dir(cwd)
-            .run()
-            .with_context(|| format!("failed running `{prog}`"))?;
+        super::narrate(duct::cmd(
+            "cmd",
+            std::iter::once("/C").chain(pieces.iter().map(String::as_str)),
+        ))
+        .dir(cwd)
+        .run()
+        .with_context(|| format!("failed running `{prog}`"))?;
     }
     #[cfg(not(windows))]
     {
-        duct::cmd(prog, args.iter().map(|s| s.as_ref()))
+        super::narrate(duct::cmd(prog, args.iter().map(|s| s.as_ref())))
             .dir(cwd)
             .run()
             .with_context(|| format!("failed running `{prog}`"))?;

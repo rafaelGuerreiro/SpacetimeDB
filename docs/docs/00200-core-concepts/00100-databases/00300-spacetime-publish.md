@@ -110,6 +110,8 @@ spacetime publish --dry-run <DATABASE_NAME>
 
 The exit code tells a script what a real publish would do: `0` if the update is compatible, `1` if the module is invalid, `2` if it needs `--delete-data`, `3` if the database does not exist yet (`0` with `--allow-new-database`), and `4` if the check itself failed. Add `--json` to print the result as one JSON object. The check compares schemas only; it does not look at the rows in your database.
 
+A `compatible` result means the host can apply the schema change. It does not promise that clients built with older generated bindings keep working; when the update would disconnect clients the result is `compatible_breaks_clients`. Use `--allow-new-database` only for a first publish: it turns "this database does not exist" into a pass, so in CI it would also hide a mistyped or deleted database name.
+
 ### Publishing Options
 
 For all available publishing options and flags, see the [`spacetime publish` CLI reference](../../00300-resources/00100-cli-reference/00100-cli-reference.md#spacetime-publish).

@@ -12,6 +12,20 @@ use std::{
 };
 use tokio::io::AsyncReadExt;
 
+/// The inspector ran and refused the module, as opposed to failing to run at all.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct ModuleRejected(String);
+
+pub(crate) fn is_module_rejection(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<ModuleRejected>())
+}
+
+#[cfg(test)]
+pub(crate) fn module_rejected(message: &str) -> anyhow::Error {
+    ModuleRejected(message.to_owned()).into()
+}
+
 fn extractor_path() -> anyhow::Result<PathBuf> {
     std::env::var_os("SPACETIMEDB_SCHEMA_EXTRACTOR")
         .map(PathBuf::from)
@@ -193,11 +207,12 @@ async fn inspect_observed(
                     )?;
                     let status = child.wait().await.context("Cannot reap local module inspector")?;
                     observation.reaped(status);
-                    ensure!(
-                        status.success(),
-                        "Local module schema inspection failed{}",
-                        inspector_diagnostics(&diagnostics)
-                    );
+                    if !status.success() {
+                        return Err(anyhow::Error::from(ModuleRejected(format!(
+                            "Local module schema inspection failed{}",
+                            inspector_diagnostics(&diagnostics)
+                        ))));
+                    }
                     Ok(())
                 }) => result.unwrap_or_else(|_| Err(anyhow::anyhow!("Local module schema inspection timed out"))),
             };
@@ -214,8 +229,11 @@ async fn inspect_observed(
             // Parser diagnostics may not echo the inspector's output.
             let SerdeWrapper::<RawModuleDef>(raw) = serde_json::from_slice(&output)
                 .map_err(|_| anyhow::anyhow!("Local module inspector returned invalid schema data"))?;
-            let schema = ModuleDef::try_from(raw)
-                .map_err(|errors| anyhow::anyhow!("Local module schema validation failed:\n{errors}"))?;
+            let schema = ModuleDef::try_from(raw).map_err(|errors| {
+                anyhow::Error::from(ModuleRejected(format!(
+                    "Local module schema validation failed:\n{errors}"
+                )))
+            })?;
             Ok(schema)
         }
         .await;

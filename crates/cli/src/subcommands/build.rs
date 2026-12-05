@@ -66,18 +66,9 @@ pub async fn exec(_config: Config, args: &ArgMatches) -> Result<(PathBuf, &'stat
     let features = features.cloned();
     let dotnet_version = args.get_one::<u8>("dotnet_version").copied();
 
-    run_build(
-        module_path,
-        lint_dir,
-        build_debug,
-        features,
-        false,
-        dotnet_version,
-        false,
-    )
+    run_build(module_path, lint_dir, build_debug, features, false, dotnet_version)
 }
 
-/// With `progress_to_stderr`, stdout is left to the caller's own output.
 pub fn run_build(
     module_path: PathBuf,
     lint_dir: Option<PathBuf>,
@@ -85,7 +76,6 @@ pub fn run_build(
     features: Option<OsString>,
     native_aot: bool,
     dotnet_version: Option<u8>,
-    progress_to_stderr: bool,
 ) -> Result<(PathBuf, &'static str), anyhow::Error> {
     // Create the project path, or make sure the target project path is empty.
     if module_path.exists() {
@@ -101,14 +91,6 @@ pub fn run_build(
             module_path.display()
         ));
     }
-
-    let progress = |message: String| {
-        if progress_to_stderr {
-            eprintln!("{message}");
-        } else {
-            println!("{message}");
-        }
-    };
 
     let result = crate::tasks::build(
         &module_path,
@@ -133,11 +115,11 @@ pub fn run_build(
                 "warning:".to_string()
             };
             eprintln!("{prefix} {warning}");
-            progress(String::new());
+            crate::tasks::progress("");
         }
     }
 
-    progress("Build finished successfully.".to_owned());
+    crate::tasks::progress("Build finished successfully.");
 
     Ok(result)
 }
@@ -147,7 +129,6 @@ pub async fn exec_with_argstring(
     arg_string: &str,
     native_aot: bool,
     dotnet_version: Option<u8>,
-    progress_to_stderr: bool,
 ) -> Result<(PathBuf, &'static str), anyhow::Error> {
     let argv = exec_with_argstring_argv(project_path, arg_string);
     let arg_matches = cli().get_matches_from(argv);
@@ -169,15 +150,7 @@ pub async fn exec_with_argstring(
         common_args::ensure_nativeaot_supported_on_host(dotnet_version)?;
     }
 
-    run_build(
-        module_path,
-        lint_dir,
-        build_debug,
-        features,
-        native_aot,
-        dotnet_version,
-        progress_to_stderr,
-    )
+    run_build(module_path, lint_dir, build_debug, features, native_aot, dotnet_version)
 }
 
 fn exec_with_argstring_argv(project_path: &Path, arg_string: &str) -> Vec<OsString> {

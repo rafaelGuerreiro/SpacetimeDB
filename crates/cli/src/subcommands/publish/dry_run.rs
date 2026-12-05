@@ -12,9 +12,10 @@ use reqwest::StatusCode;
 use serde::Serialize;
 use spacetimedb_client_api_messages::name::{PrePublishResult, PrettyPrintStyle};
 
-use super::{environment, pre_publish_response, pretty_print_style_from_env};
+use super::{environment, pre_publish_request, pretty_print_style_from_env};
 use crate::config::Config;
-use crate::util::{get_auth_header, AuthHeader};
+use crate::schema_extract::is_module_rejection;
+use crate::util::{auth_header_from_saved_token, AuthHeader};
 use crate::ExitWithCode;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -119,12 +120,9 @@ impl Report {
             PreCheck::Status { status, .. } if status == StatusCode::NOT_FOUND => {
                 Self::new(Outcome::NewDatabase, database, host)
             }
-            // The host rejects a module it cannot extract a schema from with one of these.
+            // A 500 is not here: the host also answers one when it cannot lock the database.
             PreCheck::Status { status, body }
-                if matches!(
-                    status,
-                    StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY | StatusCode::INTERNAL_SERVER_ERROR
-                ) && !body.trim().is_empty() =>
+                if matches!(status, StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY) =>
             {
                 Self::with_reason(Outcome::Invalid, database, host, format!("{status}: {body}"))
             }
@@ -136,6 +134,20 @@ impl Report {
             ),
             PreCheck::Failed(reason) => Self::with_reason(Outcome::Error, database, host, reason),
         }
+    }
+
+    fn from_local_failure(database: &str, host: &str, failure: LocalFailure) -> Self {
+        let outcome = failure.outcome();
+        Self::with_reason(outcome, database, host, format!("{:#}", failure.into_error()))
+    }
+
+    pub(super) fn unresolved_host(database: &str, server: Option<&str>, error: &anyhow::Error) -> Self {
+        Self::with_reason(
+            Outcome::Error,
+            database,
+            server.unwrap_or("<default>"),
+            format!("{error:#}"),
+        )
     }
 
     pub(super) fn exit_code(&self, allow_new_database: bool) -> u8 {
@@ -177,7 +189,6 @@ impl Report {
 }
 
 pub(super) struct Input<'a> {
-    pub server: Option<&'a str>,
     pub database: &'a str,
     pub domain: &'a str,
     pub host: &'a str,
@@ -193,9 +204,31 @@ pub(super) struct Program {
     pub js_file: Option<PathBuf>,
 }
 
-pub(super) async fn run(config: &mut Config, input: Input<'_>) -> Report {
+/// Problems with the module are `Invalid`; problems with the machine or setup are `Error`.
+enum LocalFailure {
+    Build(anyhow::Error),
+    Inspect(anyhow::Error),
+    Setup(anyhow::Error),
+}
+
+impl LocalFailure {
+    fn outcome(&self) -> Outcome {
+        match self {
+            Self::Build(_) => Outcome::Invalid,
+            Self::Inspect(e) if is_module_rejection(e) => Outcome::Invalid,
+            Self::Inspect(_) | Self::Setup(_) => Outcome::Error,
+        }
+    }
+
+    fn into_error(self) -> anyhow::Error {
+        match self {
+            Self::Build(e) | Self::Inspect(e) | Self::Setup(e) => e,
+        }
+    }
+}
+
+pub(super) async fn run(config: &Config, input: Input<'_>) -> Report {
     let Input {
-        server,
         database,
         domain,
         host,
@@ -207,12 +240,10 @@ pub(super) async fn run(config: &mut Config, input: Input<'_>) -> Report {
 
     let (program_bytes, host_type) = match local_check(program, env_config).await {
         Ok(checked) => checked,
-        Err(e) => return Report::with_reason(Outcome::Invalid, database, host, format!("{e:#}")),
+        Err(failure) => return Report::from_local_failure(database, host, failure),
     };
-    let auth_header = match get_auth_header(config, anon_identity, server, false).await {
-        Ok(auth_header) => auth_header,
-        Err(e) => return Report::with_reason(Outcome::Error, database, host, format!("{e:#}")),
-    };
+    // Saved credentials only: a dry run must not create or store an identity.
+    let auth_header = auth_header_from_saved_token(config, anon_identity);
 
     // The plan is piped to files and CI logs when stdout is not a terminal, or with `--json`.
     let style = if json || !std::io::stdout().is_terminal() {
@@ -220,45 +251,72 @@ pub(super) async fn run(config: &mut Config, input: Input<'_>) -> Report {
     } else {
         pretty_print_style_from_env()
     };
+    let client = match reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    {
+        Ok(client) => client,
+        Err(e) => return Report::with_reason(Outcome::Error, database, host, format!("{e:#}")),
+    };
     eprintln!("Checking for breaking changes...");
-    let check = pre_check(host, domain, host_type, &program_bytes, &auth_header, style).await;
+    let check = pre_check(
+        |request| client.execute(request),
+        &client,
+        host,
+        domain,
+        host_type,
+        &program_bytes,
+        &auth_header,
+        style,
+    )
+    .await;
     Report::from_pre_check(database, host, check)
 }
 
 async fn local_check(
     program: Program,
     env_config: Option<&serde_json::Value>,
-) -> anyhow::Result<(Vec<u8>, &'static str)> {
+) -> Result<(Vec<u8>, &'static str), LocalFailure> {
     let Program {
         build,
         wasm_file,
         js_file,
     } = program;
-    let (path_to_program, host_type) = super::build_program(build, wasm_file, js_file).await?;
-    let program_bytes = environment::read_program(&path_to_program)?;
-    let module_schema = environment::inspect(&program_bytes, host_type).await?;
+    let (path_to_program, host_type) = super::build_program(build, wasm_file, js_file)
+        .await
+        .map_err(LocalFailure::Build)?;
+    let program_bytes = environment::read_program(&path_to_program).map_err(LocalFailure::Setup)?;
+    let module_schema = environment::inspect(&program_bytes, host_type)
+        .await
+        .map_err(LocalFailure::Inspect)?;
     let environment = environment::resolve(module_schema.environment(), env_config, |key| std::env::var_os(key))
-        .context("invalid environment")?;
+        .context("invalid environment")
+        .map_err(LocalFailure::Setup)?;
     eprint!("{environment}");
     Ok((program_bytes, host_type))
 }
 
-async fn pre_check(
+/// Everything a dry run sends goes through `execute`, which tests replace to see the requests.
+#[allow(clippy::too_many_arguments)]
+async fn pre_check<F, Fut>(
+    execute: F,
+    client: &reqwest::Client,
     host: &str,
     domain: &str,
     host_type: &str,
     program_bytes: &[u8],
     auth_header: &AuthHeader,
     style: PrettyPrintStyle,
-) -> PreCheck {
-    let client = match reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-    {
-        Ok(client) => client,
+) -> PreCheck
+where
+    F: FnOnce(reqwest::Request) -> Fut,
+    Fut: std::future::Future<Output = reqwest::Result<reqwest::Response>>,
+{
+    let request = match pre_publish_request(client, host, domain, host_type, program_bytes, auth_header, style) {
+        Ok(request) => request,
         Err(e) => return PreCheck::Failed(format!("{e:#}")),
     };
-    let res = match pre_publish_response(&client, host, domain, host_type, program_bytes, auth_header, style).await {
+    let res = match execute(request).await {
         Ok(res) => res,
         Err(e) => return PreCheck::Failed(format!("request to {host} failed: {e:#}")),
     };
@@ -353,11 +411,7 @@ mod tests {
 
     #[test]
     fn host_refusing_the_module_is_invalid() {
-        for code in [
-            StatusCode::BAD_REQUEST,
-            StatusCode::UNPROCESSABLE_ENTITY,
-            StatusCode::INTERNAL_SERVER_ERROR,
-        ] {
+        for code in [StatusCode::BAD_REQUEST, StatusCode::UNPROCESSABLE_ENTITY] {
             let r = report(status(code, "duplicate index name"));
             assert_eq!(r.outcome, Outcome::Invalid);
             assert_eq!(r.exit_code(true), 1);
@@ -370,6 +424,7 @@ mod tests {
             status(StatusCode::UNAUTHORIZED, "no"),
             status(StatusCode::FORBIDDEN, "no"),
             status(StatusCode::BAD_GATEWAY, "upstream"),
+            status(StatusCode::INTERNAL_SERVER_ERROR, "unable to lock database"),
             status(StatusCode::INTERNAL_SERVER_ERROR, ""),
             PreCheck::Failed("connection refused".into()),
         ] {
@@ -395,6 +450,76 @@ mod tests {
                 "data_checked": false,
             })
         );
+    }
+
+    fn local(failure: LocalFailure) -> Report {
+        Report::from_local_failure("db", "http://host", failure)
+    }
+
+    #[test]
+    fn build_failures_and_rejected_modules_are_invalid() {
+        for failure in [
+            LocalFailure::Build(anyhow::anyhow!("cargo build failed")),
+            LocalFailure::Inspect(
+                crate::schema_extract::module_rejected("name `dup` is used twice").context("inspect"),
+            ),
+        ] {
+            let r = local(failure);
+            assert_eq!(r.outcome, Outcome::Invalid);
+            assert_eq!(r.exit_code(true), 1);
+        }
+    }
+
+    #[test]
+    fn missing_inspector_and_unset_environment_are_errors() {
+        for failure in [
+            LocalFailure::Inspect(anyhow::anyhow!("Cannot start local module schema inspection")),
+            LocalFailure::Setup(anyhow::anyhow!("Missing required environment variable(s) [\"KEY\"]")),
+        ] {
+            let r = local(failure);
+            assert_eq!(r.outcome, Outcome::Error);
+            assert_eq!(r.exit_code(true), 4);
+        }
+    }
+
+    #[test]
+    fn unknown_server_is_an_error() {
+        let r = Report::unresolved_host("db", Some("nowhere"), &anyhow::anyhow!("no such server"));
+        assert_eq!(r.outcome, Outcome::Error);
+        assert_eq!(r.exit_code(true), 4);
+    }
+
+    #[tokio::test]
+    async fn dry_run_sends_one_pre_publish_post_and_nothing_else() {
+        let sent = std::sync::Mutex::new(Vec::new());
+        let client = reqwest::Client::new();
+        let auth = AuthHeader::anonymous();
+        let check = pre_check(
+            |request: reqwest::Request| {
+                sent.lock()
+                    .unwrap()
+                    .push((request.method().clone(), request.url().clone()));
+                std::future::ready(Ok(reqwest::Response::from(
+                    http::Response::builder().status(404).body("").unwrap(),
+                )))
+            },
+            &client,
+            "http://host",
+            "db",
+            "Wasm",
+            b"module",
+            &auth,
+            PrettyPrintStyle::NoColor,
+        )
+        .await;
+
+        assert_eq!(report(check).outcome, Outcome::NewDatabase);
+        let sent = sent.into_inner().unwrap();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        let (method, url) = &sent[0];
+        assert_eq!(method, reqwest::Method::POST);
+        assert_eq!(url.path(), "/v1/database/db/pre_publish");
+        assert_eq!(url.query(), Some("style=NoColor&host_type=Wasm"));
     }
 
     #[test]

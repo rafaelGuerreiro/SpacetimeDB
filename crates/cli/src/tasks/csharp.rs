@@ -188,7 +188,7 @@ pub(crate) fn build_csharp(
     // global.json won't have any effect and wrong .NET SDK might be picked.
     macro_rules! dotnet {
         ($($arg:expr),*) => {
-            duct::cmd!("dotnet", $($arg),*).dir(project_path)
+            super::narrate(duct::cmd!("dotnet", $($arg),*)).dir(project_path)
         };
     }
 
@@ -229,7 +229,9 @@ pub(crate) fn build_csharp(
         // .NET 10: always use NativeAOT-LLVM, no flag needed.
         (Some(10), _) => {
             if native_aot_flag {
-                println!("Note: --native-aot is not needed with .NET 10 (NativeAOT-LLVM is used automatically).");
+                super::progress(
+                    "Note: --native-aot is not needed with .NET 10 (NativeAOT-LLVM is used automatically).",
+                );
             }
             CsharpBuildPath::Net10Aot
         }
@@ -379,7 +381,9 @@ pub(crate) fn build_csharp(
             restore_args.push(csproj_file_name.clone());
         }
         restore_args.extend(["--force".into(), format!("-p:{target_frameworks_override}").into()]);
-        duct::cmd("dotnet", restore_args).dir(project_path).run()?;
+        super::narrate(duct::cmd("dotnet", restore_args))
+            .dir(project_path)
+            .run()?;
 
         if let Some(csproj_path) = csproj_tfms.as_ref().map(|tfms| &tfms.path) {
             let mut references = Vec::new();
@@ -390,7 +394,7 @@ pub(crate) fn build_csharp(
                 .filter(|path| targets_netstandard20(path))
             {
                 let reference = fs::canonicalize(&reference).unwrap_or(reference);
-                duct::cmd("dotnet", ["restore".as_ref(), reference.as_os_str()])
+                super::narrate(duct::cmd("dotnet", ["restore".as_ref(), reference.as_os_str()]))
                     .dir(project_path)
                     .run()?;
             }
@@ -425,7 +429,9 @@ pub(crate) fn build_csharp(
         publish_args.push("--force".into());
         publish_args.push(format!("-p:{target_frameworks_override}").into());
     }
-    duct::cmd("dotnet", publish_args).dir(project_path).run()?;
+    super::narrate(duct::cmd("dotnet", publish_args))
+        .dir(project_path)
+        .run()?;
 
     // check for the old .NET 7 path for projects that haven't migrated yet
     let bad_output_paths = [

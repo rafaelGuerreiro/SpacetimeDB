@@ -486,6 +486,10 @@ pub async fn exec_with_options(
     quiet_config: bool,
     pre_loaded_config: Option<&LoadedConfig>,
 ) -> Result<(), anyhow::Error> {
+    if args.get_flag("dry_run") {
+        crate::tasks::reserve_stdout();
+    }
+
     // Build schema
     let cmd = cli();
     let schema = build_publish_schema(&cmd)?;
@@ -514,7 +518,7 @@ pub async fn exec_with_options(
         owned_loaded.as_ref().inspect(|loaded| {
             if !quiet_config {
                 for path in &loaded.loaded_files {
-                    println!("Using configuration from {}", path.display());
+                    crate::tasks::progress(format!("Using configuration from {}", path.display()));
                 }
             }
         })
@@ -661,7 +665,14 @@ async fn execute_publish_configs<'a>(
                 );
             }
         }
-        let database_host = config.get_host_url(server)?;
+        let database_host = match config.get_host_url(server) {
+            Ok(host) => host,
+            Err(e) if dry_run.enabled => {
+                let report = dry_run::Report::unresolved_host(name_or_identity.unwrap_or_default(), server, &e);
+                return dry_run::finish(&report, dry_run.json, dry_run.allow_new_database);
+            }
+            Err(e) => return Err(e),
+        };
         let build_options = command_config
             .get_one::<String>("build_options")?
             .unwrap_or_else(String::new);
@@ -679,36 +690,24 @@ async fn execute_publish_configs<'a>(
             parse_optional_dotnet_version(dotnet_version.as_deref())?
         };
 
-        let (name_or_identity, parent) = validate_name_and_parent(name_or_identity, parent)?;
-
-        if let Some(path_to_project) = path_to_project.as_ref()
-            && !path_to_project.exists()
-        {
-            return Err(anyhow::anyhow!(
-                "Project path does not exist: {}",
-                path_to_project.display()
-            ));
-        }
-
-        let build_input = BuildInput {
-            project: path_to_project,
-            build_options,
-            native_aot,
-            dotnet_version,
-            progress_to_stderr: dry_run.enabled,
-        };
         if dry_run::Flow::of(dry_run.enabled) == dry_run::Flow::StopAfterPrePublish {
-            let database = name_or_identity.context("--dry-run requires a database name or identity")?;
+            let (database, _) = validate_name_and_parent(name_or_identity, parent)?;
+            let database = database.context("--dry-run requires a database name or identity")?;
+            ensure_project_path_exists(path_to_project.as_deref())?;
             let report = dry_run::run(
                 config,
                 dry_run::Input {
-                    server,
                     database,
                     domain: &percent_encode_name(database),
                     host: &database_host,
                     anon_identity,
                     program: dry_run::Program {
-                        build: build_input,
+                        build: BuildInput {
+                            project: path_to_project,
+                            build_options,
+                            native_aot,
+                            dotnet_version,
+                        },
                         wasm_file,
                         js_file,
                     },
@@ -725,6 +724,17 @@ async fn execute_publish_configs<'a>(
         // TODO(jdetter): We should maybe have some sort of user prompt here for them to be able to
         //  easily create a new identity with an email
         let auth_header = get_auth_header(config, anon_identity, server, !yes.skip_login).await?;
+
+        let (name_or_identity, parent) = validate_name_and_parent(name_or_identity, parent)?;
+
+        ensure_project_path_exists(path_to_project.as_deref())?;
+
+        let build_input = BuildInput {
+            project: path_to_project,
+            build_options,
+            native_aot,
+            dotnet_version,
+        };
 
         // Decide program file path and read program.
         // Optionally build the program.
@@ -870,6 +880,15 @@ async fn execute_publish_configs<'a>(
     Ok(())
 }
 
+fn ensure_project_path_exists(path_to_project: Option<&std::path::Path>) -> anyhow::Result<()> {
+    if let Some(path_to_project) = path_to_project
+        && !path_to_project.exists()
+    {
+        anyhow::bail!("Project path does not exist: {}", path_to_project.display());
+    }
+    Ok(())
+}
+
 fn percent_encode_name(name_or_identity: &str) -> String {
     let encode_set = const { &percent_encoding::NON_ALPHANUMERIC.remove(b'_').remove(b'-') };
     percent_encoding::percent_encode(name_or_identity.as_bytes(), encode_set).to_string()
@@ -880,8 +899,6 @@ struct BuildInput {
     build_options: String,
     native_aot: bool,
     dotnet_version: Option<u8>,
-    /// stdout carries only the dry-run result.
-    progress_to_stderr: bool,
 }
 
 async fn build_program(
@@ -889,22 +906,15 @@ async fn build_program(
     wasm_file: Option<PathBuf>,
     js_file: Option<PathBuf>,
 ) -> anyhow::Result<(PathBuf, &'static str)> {
-    let progress = |message: String| {
-        if build.progress_to_stderr {
-            eprintln!("{message}");
-        } else {
-            println!("{message}");
-        }
-    };
     if let Some(path) = wasm_file {
-        progress(format!(
+        crate::tasks::progress(format!(
             "(WASM) Skipping build. Instead we are publishing {}",
             path.display()
         ));
         return Ok((path, "Wasm"));
     }
     if let Some(path) = js_file {
-        progress(format!(
+        crate::tasks::progress(format!(
             "(JS) Skipping build. Instead we are publishing {}",
             path.display()
         ));
@@ -918,7 +928,6 @@ async fn build_program(
         &build.build_options,
         build.native_aot,
         build.dotnet_version,
-        build.progress_to_stderr,
     )
     .await
 }
@@ -1058,7 +1067,7 @@ async fn apply_pre_publish_if_needed(
 }
 
 /// The only request `--dry-run` sends to a database route.
-async fn pre_publish_response(
+fn pre_publish_request(
     client: &reqwest::Client,
     database_host: &str,
     domain: &str,
@@ -1066,15 +1075,14 @@ async fn pre_publish_response(
     program_bytes: &[u8],
     auth_header: &AuthHeader,
     style: PrettyPrintStyle,
-) -> reqwest::Result<reqwest::Response> {
+) -> reqwest::Result<reqwest::Request> {
     let builder = client
         .post(format!("{database_host}/v1/database/{domain}/pre_publish"))
         .query(&[("style", style)])
         .query(&[("host_type", host_type)]);
     add_auth_header_opt(builder, auth_header)
         .body(program_bytes.to_vec())
-        .send()
-        .await
+        .build()
 }
 
 async fn call_pre_publish(
@@ -1086,7 +1094,7 @@ async fn call_pre_publish(
     auth_header: &AuthHeader,
 ) -> Result<Option<PrePublishResult>, anyhow::Error> {
     println!("Checking for breaking changes...");
-    let res = pre_publish_response(
+    let request = pre_publish_request(
         client,
         database_host,
         domain,
@@ -1094,8 +1102,8 @@ async fn call_pre_publish(
         program_bytes,
         auth_header,
         pretty_print_style_from_env(),
-    )
-    .await?;
+    )?;
+    let res = client.execute(request).await?;
 
     if res.status() == StatusCode::NOT_FOUND {
         // This is a new database, so there are no breaking changes

@@ -64,7 +64,11 @@ pub(crate) fn build_javascript(project_path: &Path, build_debug: bool) -> anyhow
 
     let tsc_path = find_tsc_path(&cwd);
     if let Some(tsc_path) = tsc_path {
-        let status = std::process::Command::new(tsc_path)
+        let mut tsc = std::process::Command::new(tsc_path);
+        if super::stdout_reserved() {
+            tsc.stdout(std::process::Stdio::from(std::io::stderr()));
+        }
+        let status = tsc
             .arg("--noEmit")
             .current_dir(&cwd)
             .status()

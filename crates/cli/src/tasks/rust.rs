@@ -32,7 +32,7 @@ pub(crate) fn build_rust(
     // Make sure that we have the wasm target installed
     if !has_wasm32_target() {
         if has_rust_up() {
-            cmd!("rustup", "target", "add", "wasm32-unknown-unknown")
+            super::narrate(cmd!("rustup", "target", "add", "wasm32-unknown-unknown"))
                 .run()
                 .context("Failed to install wasm32-unknown-unknown target with rustup")?;
         } else {
@@ -73,10 +73,10 @@ pub(crate) fn build_rust(
             );
         }
     } else {
-        println!(
+        super::progress(
             "Warning: Skipping checks for nonfunctional print statements.\n\
             If you have used builtin macros for printing, such as println!,\n\
-            your logs will not show up."
+            your logs will not show up.",
         );
     }
 

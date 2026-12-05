@@ -206,6 +206,11 @@ pub struct AuthHeader {
     token: Option<String>,
 }
 impl AuthHeader {
+    #[cfg(test)]
+    pub(crate) fn anonymous() -> Self {
+        Self { token: None }
+    }
+
     pub fn to_header(&self) -> Option<http::HeaderValue> {
         self.token.as_ref().map(|token| {
             let mut val = http::HeaderValue::try_from(["Bearer ", token].concat()).unwrap();
