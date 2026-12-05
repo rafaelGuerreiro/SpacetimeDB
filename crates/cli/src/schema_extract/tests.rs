@@ -220,7 +220,8 @@ async fn timeout_and_caller_drop_produce_positive_wait_receipts() {
 fn only_an_inspector_error_exit_is_a_module_rejection() {
     use std::os::unix::process::ExitStatusExt;
     let exited = |code: i32| std::process::ExitStatus::from_raw(code << 8);
-    assert!(inspector_rejected(exited(1)));
+    assert!(inspector_rejected(exited(65)));
+    assert!(!inspector_rejected(exited(1)), "the standalone panic hook exits with 1");
     assert!(!inspector_rejected(exited(101)));
     assert!(
         !inspector_rejected(std::process::ExitStatus::from_raw(9)),

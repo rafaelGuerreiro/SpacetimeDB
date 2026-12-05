@@ -7,31 +7,15 @@ use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use anyhow::Context;
-use reqwest::StatusCode;
+use anyhow::{ensure, Context};
+use reqwest::{StatusCode, Url};
 use serde::Serialize;
 use spacetimedb_client_api_messages::name::{PrePublishResult, PrettyPrintStyle};
 
-use super::{environment, pre_publish_request, pretty_print_style_from_env, Delivery, Execute, Loaded};
+use super::{environment, pretty_print_style_from_env, Io};
 use crate::schema_extract::is_module_rejection;
-use crate::util::AuthHeader;
+use crate::util::{add_auth_header_opt, AuthHeader};
 use crate::ExitWithCode;
-
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum Flow {
-    StopAfterPrePublish,
-    Publish,
-}
-
-impl Flow {
-    pub(super) fn of(dry_run: bool) -> Self {
-        if dry_run {
-            Self::StopAfterPrePublish
-        } else {
-            Self::Publish
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -240,22 +224,35 @@ pub(super) async fn load(program: Program, env_config: Option<&serde_json::Value
     Ok(Loaded {
         program_bytes,
         host_type,
-        environment,
     })
 }
 
-pub(super) async fn check(exec: &impl Execute, delivery: Delivery<'_>) -> Report {
-    let Delivery {
+pub(super) struct Loaded {
+    pub(super) program_bytes: Vec<u8>,
+    pub(super) host_type: &'static str,
+}
+
+pub(super) struct Target<'a> {
+    pub host: &'a str,
+    pub database: &'a str,
+    pub anon_identity: bool,
+    pub auth_header: AuthHeader,
+    pub program: Program,
+    pub env_config: Option<&'a serde_json::Value>,
+    pub json: bool,
+}
+
+pub(super) async fn check(io: &impl Io, target: Target<'_>) -> Report {
+    let Target {
         host,
         database,
-        auth_header,
         anon_identity,
+        auth_header,
+        program,
+        env_config,
         json,
-        loaded,
-        ..
-    } = delivery;
-    let database = database.unwrap_or_default();
-    let loaded = match loaded {
+    } = target;
+    let loaded = match io.load(program, env_config).await {
         Ok(loaded) => loaded,
         Err(failure) => return Report::from_local_failure(database, host, failure),
     };
@@ -276,33 +273,56 @@ pub(super) async fn check(exec: &impl Execute, delivery: Delivery<'_>) -> Report
         pretty_print_style_from_env()
     };
     eprintln!("Checking for breaking changes...");
-    let check = pre_check(exec, host, database, &loaded, &auth_header, style).await;
+    let check = pre_check(io, host, database, &loaded, &auth_header, style).await;
     Report::from_pre_check(database, host, check)
 }
 
+/// The `/pre_publish` endpoint under the server URL. The path is built from segments and
+/// checked, because a query string would otherwise swallow the suffix and send the request
+/// to the publish route.
+fn pre_publish_url(database_host: &str, database: &str) -> anyhow::Result<Url> {
+    let mut url = Url::parse(database_host).with_context(|| format!("invalid server URL {database_host:?}"))?;
+    ensure!(
+        matches!(url.scheme(), "http" | "https"),
+        "server URL {database_host:?} must use http or https"
+    );
+    ensure!(
+        url.query().is_none() && url.fragment().is_none(),
+        "server URL {database_host:?} must not contain a query or fragment"
+    );
+    url.path_segments_mut()
+        .map_err(|()| anyhow::anyhow!("server URL {database_host:?} cannot hold a path"))?
+        .pop_if_empty()
+        .extend(["v1", "database", database, "pre_publish"]);
+    ensure!(
+        url.path().ends_with("/pre_publish"),
+        "refusing to send to {url}: it is not a pre_publish endpoint"
+    );
+    Ok(url)
+}
+
 async fn pre_check(
-    exec: &impl Execute,
+    io: &impl Io,
     host: &str,
     database: &str,
     loaded: &Loaded,
     auth_header: &AuthHeader,
     style: PrettyPrintStyle,
 ) -> PreCheck {
-    // Only builds the request; `exec` sends it.
-    let client = reqwest::Client::new();
-    let request = match pre_publish_request(
-        &client,
-        host,
-        database,
-        loaded.host_type,
-        &loaded.program_bytes,
-        auth_header,
-        style,
-    ) {
+    // Only builds the request; `io` sends it.
+    let request = match pre_publish_url(host, database).and_then(|url| {
+        let builder = reqwest::Client::new()
+            .post(url)
+            .query(&[("style", style)])
+            .query(&[("host_type", loaded.host_type)]);
+        Ok(add_auth_header_opt(builder, auth_header)
+            .body(loaded.program_bytes.clone())
+            .build()?)
+    }) {
         Ok(request) => request,
         Err(e) => return PreCheck::Failed(format!("{e:#}")),
     };
-    let res = match exec.execute(request).await {
+    let res = match io.execute(request).await {
         Ok(res) => res,
         Err(e) => return PreCheck::Failed(format!("request to {host} failed: {e:#}")),
     };
@@ -483,8 +503,19 @@ mod tests {
     }
 
     #[test]
-    fn dry_run_stops_before_the_publish_request() {
-        assert_eq!(Flow::of(true), Flow::StopAfterPrePublish);
-        assert_eq!(Flow::of(false), Flow::Publish);
+    fn pre_publish_url_is_built_from_path_segments() {
+        let url = |host: &str| pre_publish_url(host, "db").map(|url| url.to_string());
+        assert_eq!(url("https://host").unwrap(), "https://host/v1/database/db/pre_publish");
+        assert_eq!(
+            url("https://host/base/").unwrap(),
+            "https://host/base/v1/database/db/pre_publish"
+        );
+        assert_eq!(
+            pre_publish_url("https://host", "a b").unwrap().path(),
+            "/v1/database/a%20b/pre_publish"
+        );
+        for rejected in ["https://host/?x=1", "https://host/#frag", "ftp://host", "not a url"] {
+            assert!(url(rejected).is_err(), "{rejected}");
+        }
     }
 }

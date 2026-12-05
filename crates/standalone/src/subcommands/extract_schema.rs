@@ -44,6 +44,12 @@ impl HostType {
     }
 }
 
+/// The exit status for a module that `extract_schema` refuses. The process-wide panic hook exits
+/// with 1 and a killed process has no status, so callers need a status of their own to tell a
+/// refused module from a crashed inspector. `spacetimedb-cli` reads the same value in
+/// `schema_extract.rs`.
+pub const MODULE_REJECTED_EXIT_CODE: i32 = 65;
+
 pub fn cli() -> clap::Command {
     Args::command()
 }
@@ -65,7 +71,13 @@ pub async fn exec(args: &ArgMatches) -> anyhow::Result<()> {
         .await
         .with_context(|| format!("could not read module file {}", args.module.display()))?;
 
-    let module_def = extract_schema(program_bytes.into(), host_type.into()).await?;
+    let module_def = match extract_schema(program_bytes.into(), host_type.into()).await {
+        Ok(module_def) => module_def,
+        Err(e) => {
+            eprintln!("Error: {e:?}");
+            std::process::exit(MODULE_REJECTED_EXIT_CODE);
+        }
+    };
 
     let raw_def = RawModuleDef::V10(RawModuleDefV10::from(module_def));
 

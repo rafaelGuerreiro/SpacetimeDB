@@ -17,10 +17,13 @@ use tokio::io::AsyncReadExt;
 #[error("{0}")]
 pub(crate) struct ModuleRejected(String);
 
-/// The inspector reports a module it refuses by returning an error, which exits with 1.
-/// A signal or a panic is the inspector failing, not the module being wrong.
+/// The inspector's exit status for a module it refuses; keep in sync with `spacetimedb-standalone`.
+/// Its panic hook exits with 1 and a killed process has no status, so neither can be mistaken
+/// for a refused module.
+const MODULE_REJECTED_EXIT_CODE: i32 = 65;
+
 fn inspector_rejected(status: std::process::ExitStatus) -> bool {
-    status.code() == Some(1)
+    status.code() == Some(MODULE_REJECTED_EXIT_CODE)
 }
 
 pub(crate) fn is_module_rejection(error: &anyhow::Error) -> bool {
